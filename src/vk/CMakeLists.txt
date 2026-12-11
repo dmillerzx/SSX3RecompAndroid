@@ -79,6 +79,9 @@ add_library(vkr STATIC vkr.c vsh_spv.c ${VKR_HEADERS})
 # vkr_backend.c is added by the game build (needs the toolkit headers).
 target_include_directories(vkr PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PRIVATE "${VKR_GEN}")
 target_link_libraries(vkr PUBLIC Vulkan::Vulkan)
+if(ANDROID)
+    target_link_libraries(vkr PUBLIC android)
+endif()
 
 add_executable(vkr_selftest vkr_selftest.c)
 target_link_libraries(vkr_selftest PRIVATE vkr)

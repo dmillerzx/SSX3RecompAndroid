@@ -84,9 +84,17 @@ static double vkr_now_ms(void)
 
 #define VKR_BUF_BYTES (32u << 20)       /* vertex+index staging per frame */
 #ifdef __ANDROID__
-#define VKR_FRAMES 2                    /* frames in flight */
+#ifdef __ANDROID__
+#define VKR_FRAMES 3                    /* triple-buffer AHB/fence pipeline */
 #else
 #define VKR_FRAMES 2                    /* frames in flight */
+#endif
+#else
+#ifdef __ANDROID__
+#define VKR_FRAMES 3                    /* triple-buffer AHB/fence pipeline */
+#else
+#define VKR_FRAMES 2                    /* frames in flight */
+#endif
 #endif
 #define VKR_SPEC_WORDS 39               /* xbox.frag SPEC + S0..S37 */
 #define VKR_PIPE_INDEX 8192
