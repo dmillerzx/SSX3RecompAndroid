@@ -468,3 +468,9 @@ not covered by the GPL: they are Bl4ckH4nd's work (see Credits).
   workflow and the open investigations.
 - [docs/VULKAN.html](docs/VULKAN.html) and [docs/LINUX.md](docs/LINUX.md):
   the Vulkan renderer and the Linux port, by Corné Dorrestijn.
+
+---
+
+## Support
+
+If this project has been useful to you, you can support ongoing development on [GitHub Sponsors](https://github.com/sponsors/dmillerzx), [Ko-fi](https://ko-fi.com/dmillerzx), or [Buy Me a Coffee](https://buymeacoffee.com/dmillerzx). Totally optional—everything stays free and open source.
