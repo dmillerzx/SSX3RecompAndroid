@@ -1,16 +1,43 @@
-# SSX3RecompAndroid
+# 🏂 SSX 3 — Community Android & Handheld Port
 
-[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/1080-ssx-3/)
+<p align="center">
+  <a href="https://github.com/dmillerzx/SSX3RecompAndroid/releases/latest">
+    <img src="https://img.shields.io/github/v/release/dmillerzx/SSX3RecompAndroid?label=Latest%20Android%20APK&color=brightgreen&style=for-the-badge" alt="Latest Android APK">
+  </a>
+  <a href="https://github.com/dmillerzx/SSX3RecompAndroid/releases">
+    <img src="https://img.shields.io/badge/Platform-Android%20arm64--v8a-blue?style=for-the-badge&logo=android" alt="Platform: Android arm64-v8a">
+  </a>
+  <img src="https://img.shields.io/badge/Graphics-Vulkan%201.1%2B%201080p%2060FPS-red?style=for-the-badge&logo=vulkan" alt="Vulkan 1.1+ 1080p 60FPS">
+  <img src="https://img.shields.io/badge/Updates-Obtainium%20Ready-purple?style=for-the-badge" alt="Obtainium Ready">
+  <a href="https://github.com/dmillerzx/SSX3RecompAndroid/releases">
+    <img src="https://img.shields.io/github/downloads/dmillerzx/SSX3RecompAndroid/total?style=for-the-badge&color=teal" alt="Total Downloads">
+  </a>
+  <a href="https://playported.com/ports/1080-ssx-3/">
+    <img src="https://playported.com/badge.svg" alt="Listed on PlayPorted">
+  </a>
+</p>
 
-An **Android port** of [ssx3-recomp](https://github.com/koenhendriks/SSX3-recomp), the static
-recompilation of **SSX 3** (original Xbox, PAL): the game's PowerPC code is recompiled to
-native ARM64 and the Xbox GPU is emulated on Vulkan. **There is no emulator in between**: it
-runs on the phone itself, with on-screen controls and saves written to the device.
+> [!NOTE]
+> **Community Android Handheld Fork**: This fork is maintained by [dmillerzx](https://github.com/dmillerzx) with Adreno 650 / Vulkan 1.1+ 1080p60 optimizations — actively tested and verified on the **Retroid Pocket 5** (Snapdragon 865, Adreno 650, Android 13) and generic `arm64-v8a` Android 10+ handhelds.
+>
+> * **Upstream Credits**: Desktop recompilation and Vulkan renderer by [koenhendriks/SSX3-recomp](https://github.com/koenhendriks/SSX3-recomp); upstream Android platform layer and `xboxrecomp` toolkit by [DouglasHalse/SSX3RecompAndroid](https://github.com/DouglasHalse/SSX3RecompAndroid) and [DouglasHalse/xboxrecomp](https://github.com/DouglasHalse/xboxrecomp).
+> * **No Game Assets**: This repository and its releases contain **no game data or copyrighted files**. You must provide your own legally obtained **SSX 3 (Original Xbox, PAL)** `.iso` or `.xiso` disc image.
 
-Upstream targets Windows and Linux and supplies almost everything here: the recompiled code,
-the Vulkan renderer, the launcher, HD textures, widescreen. This fork adds the Android platform
-layer and what a phone needs. The toolkit side of it lives in
-[DouglasHalse/xboxrecomp](https://github.com/DouglasHalse/xboxrecomp) (branch `android-port-018`).
+> [!TIP]
+> **Save Data, Cache & Checksum Verification**: Imported game data, saves, settings (`recomp.cfg`), pipeline cache (`vkr_pipe_*.bin`), and logs (`stderr.log`) live in `/sdcard/Android/data/com.douglashalse.ssx3/files/ssx3/`. Every release includes a `.sha256` file (`sha256sum -c ssx3-android-*.apk.sha256`).
+>
+> **Obtainium Auto-Updates**: Add `https://github.com/dmillerzx/SSX3RecompAndroid` in Obtainium with APK filter `ssx3-android-.*\.apk$` to receive automatic updates.
+
+An **Android native static recompilation** of **SSX 3** (original Xbox, PAL): the game's x86/Xbox code is statically recompiled to native ARM64 and the NV2A GPU is rendered on Vulkan. **There is no emulator in between** — it runs natively on Android with on-screen controls, physical controller support, HD textures, and widescreen.
+
+### What This Fork Adds (Adreno 650 / Handheld Tuning)
+
+| Feature | Implementation |
+| :--- | :--- |
+| **VSH SPIR-V JIT & Pipeline Cache** | Compiles Xbox vertex shaders (`vsh_spv.c`) to Vulkan SPIR-V and persists compiled graphics pipelines (`pcache_graphics`) to eliminate repeat shader stutters |
+| **AHardwareBuffer Zero-Copy & Triple Buffering** | Uses `VK_ANDROID_external_memory_android_hardware_buffer` (`VKR_FRAMES=3`) with `AHardwareBuffer` EGLImage presentation to avoid CPU framebuffer readback/upload stalls |
+| **Vulkan 1.1 Render-Pass & TBDR Optimizations** | Supports `VkRenderPass` + `VK_KHR_push_descriptor` + `VK_EXT_extended_dynamic_state` on Vulkan 1.1 drivers, prefers `D24_UNORM_S8_UINT`, and deduplicates uniform buffers (`last_ub`) and stencil state (`last_st_words`) |
+| **Storage & Fault-Log Guard** | Caps `signals.log` globally at 2,000 entries across all fault codes (`SEGV_MAPERR` / `SEGV_ACCERR`) to prevent multi-GB I/O storms, plus `scripts/verify_android_invariants.py` for post-rebase verification |
 
 ## Made with AI
 
@@ -75,6 +102,7 @@ screen, **Off** leaves only the controller.
 
 | Device | GPU | Vulkan | What was checked |
 |---|---|---|---|
+| **Retroid Pocket 5 (RP5)**, Android 13, arm64 | Qualcomm Adreno 650 (Snapdragon 865) | 1.1 | 1080p60 gameplay, Vulkan 1.1 `VkRenderPass` + `AHardwareBuffer` zero-copy, persistent pipeline cache, audio at 48 kHz, physical & touch controls |
 | Samsung Galaxy S24 (SM-S921B), Android 16, arm64 | Samsung Xclipse 940 (AMD RDNA 3 based) | 1.3 | Boot, menus, races, save, load, in-game delete, audio at 48 kHz, on-screen controls |
 | Android emulator, x86-64 | SwiftShader (software Vulkan) | 1.3 | Used to test logic and input; far too slow to play |
 
