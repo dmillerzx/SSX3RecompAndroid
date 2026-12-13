@@ -12,6 +12,9 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
@@ -50,6 +53,12 @@ static void stats_tick(void)
     if (!last) last = t;
     if (t - last < 1000.0)
         return;
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "SSX3PERF",
+            "[VKRSTAT] draws %u tex-creates %u flips %u | ms/s: draw-total %.0f lookup+hash %.0f"
+            " decode+upload %.0f vkr_draw %.0f flip %.0f", s_n[0], s_n[1], s_n[2],
+            s_t[0], s_t[1], s_t[2], s_t[3], s_t[4]);
+#else
     fprintf(stderr, "[VKRSTAT] draws %u tex-creates %u flips %u | ms/s: draw-total %.0f lookup+hash %.0f"
             " decode+upload %.0f (decode %.0f, hd+create %.0f) vkr_draw %.0f flip %.0f\n", s_n[0], s_n[1], s_n[2],
             s_t[0], s_t[1], s_t[2], s_t[6], s_t[7], s_t[3], s_t[4]);
@@ -66,11 +75,11 @@ static void stats_tick(void)
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void *xbox_GuestToHost(uint32_t va);   /* any mapped guest range (also the web build) */
 extern void xbox_FramebufferPublishImage(const uint32_t *px, uint32_t w, uint32_t h);
-
 /* Diagnostic counters for the frame-stall watchdog in thread_dump.c: the first
  * tells whether the guest is still submitting frames, the second whether the
  * presenter is still publishing them. */
 volatile unsigned long ssx3_JobsSubmitted, ssx3_FramesPresented;
+extern void xbox_FramebufferPublishAHB(void *ahb, uint32_t w, uint32_t h);
 extern int ssx3_WidescreenNow(void);
 extern int ssx3_InGame(void);
 extern int ssx3_InGameMenuUp(void);
@@ -333,74 +342,30 @@ static void *flip_thread(void *unused)
         j = s_jobs[s_job_head];
         pthread_mutex_unlock(&s_job_lock);
         px = vkr_frame_pixels(s_vk, j.slot);
-        if (px) {
-            uint8_t *surf = (uint8_t *)xbox_GuestToHost(j.offset);
-            uint32_t fw, fh;
-            const uint8_t *full;
-            for (y = 0; y < j.h; y++)
-                memcpy(surf + (size_t)(j.y + y) * j.pitch + (size_t)j.x * 4,
-                       px + (size_t)y * j.w * 4, (size_t)j.w * 4);
-            glitch_catch(px, j.w, j.h, j.frame);
-            {
-                static int gdumped;
-                const char *dv = getenv("RECOMP_DUMP_FRAME");
-                if (dv && *dv && *dv != '0' && !gdumped && dump_clock() > 8.0) {
-                    char path[512];
-                    const char *home = getenv("HOME");
-                    FILE *df;
-                    gdumped = 1;
-                    snprintf(path, sizeof path, "%s/../guest_dump.ppm", home ? home : ".");
-                    df = fopen(path, "wb");
-                    if (df) {
-                        uint32_t yy, xx;
-                        fprintf(df, "P6\n%u %u\n255\n", j.w, j.h);
-                        for (yy = 0; yy < j.h; yy++)
-                            for (xx = 0; xx < j.w; xx++) {
-                                const uint8_t *q = (const uint8_t *)xbox_GuestToHost(j.offset)
-                                                 + (size_t)yy * j.pitch + (size_t)xx * 4;
-                                fputc(q[2], df); fputc(q[1], df); fputc(q[0], df);
-                            }
-                        fclose(df);
-                        fprintf(stderr, "[VKR] guest dump %s: %ux%u pitch %u\n", path, j.w, j.h, j.pitch);
-                    }
-                }
+        {
+            uint32_t fw = 0, fh = 0;
+            const uint8_t *full = NULL;
+            void *ahb = vkr_frame_ahb(s_vk, j.slot, &fw, &fh);
+            if (px) {
+                uint8_t *surf = (uint8_t *)xbox_GuestToHost(j.offset);
+                for (y = 0; y < j.h; y++)
+                    memcpy(surf + (size_t)(j.y + y) * j.pitch + (size_t)j.x * 4,
+                           px + (size_t)y * j.w * 4, (size_t)j.w * 4);
+                glitch_catch(px, j.w, j.h, j.frame);
             }
-            /* Higher internal resolution: the window shows the full image. */
-            full = vkr_frame_pixels_full(s_vk, j.slot, &fw, &fh);
-            if (full) {
-                {
-                    static int dumped, said;
-                    const char *dv = getenv("RECOMP_DUMP_FRAME");
-                    if (!said && dump_clock() > 4.0) {
-                        said = 1;
-                        fprintf(stderr, "[VKR] publish %ux%u\n", fw, fh);
-                    }
-                    if (dv && *dv && *dv != '0' && !dumped && dump_clock() > 8.0 && fw > 0 && fh > 0) {
-                        char path[512];
-                        const char *home = getenv("HOME");
-                        FILE *df;
-                        dumped = 1;
-                        snprintf(path, sizeof path, "%s/../frame_dump.ppm", home ? home : ".");
-                        df = fopen(path, "wb");
-                        if (df) {
-                            uint32_t yy, xx;
-                            fprintf(df, "P6\n%u %u\n255\n", fw, fh);
-                            for (yy = 0; yy < fh; yy++)
-                                for (xx = 0; xx < fw; xx++) {
-                                    const uint8_t *q = full + ((size_t)yy * fw + xx) * 4;
-                                    fputc(q[2], df); fputc(q[1], df); fputc(q[0], df);
-                                }
-                            fclose(df);
-                        }
-                        fprintf(stderr, "[VKR] dumped %s: %ux%u\n", path, fw, fh);
-                    }
-                }
-                xbox_FramebufferPublishImage((const uint32_t *)full, fw, fh);
+            if (ahb && !j.shot) {
+                xbox_FramebufferPublishAHB(ahb, fw, fh);
                 ssx3_FramesPresented++;
-                record_frame(full, fw, fh);
+            } else if (px) {
+                full = vkr_frame_pixels_full(s_vk, j.slot, &fw, &fh);
+                if (full) {
+                    xbox_FramebufferPublishImage((const uint32_t *)full, fw, fh);
+                    ssx3_FramesPresented++;
+                    record_frame(full, fw, fh);
+                }
+                if (full && j.shot)
+                    mbtest_write(&j, full, fw, fh);
             }
-            if (full && j.shot)
-                mbtest_write(&j, full, fw, fh);
         }
         pthread_mutex_lock(&s_job_lock);
         s_job_head = (s_job_head + 1) % 4;

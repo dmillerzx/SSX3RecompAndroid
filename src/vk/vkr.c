@@ -3,6 +3,7 @@
 
 #if defined(__ANDROID__)
 # include <android/log.h>
+# include <android/hardware_buffer.h>
 # define VKRLOG(...) __android_log_print(ANDROID_LOG_INFO, "SSX3PERF", __VA_ARGS__)
 #else
 # define VKRLOG(...) fprintf(stderr, __VA_ARGS__)
@@ -15,10 +16,14 @@
 #endif
 
 #include "vkr_thread.h"
+#include "vsh_spv.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
+#ifdef __ANDROID__
+#include <vulkan/vulkan_android.h>
+#endif
 
 #include "xbox_vert_spv.h"
 #include "xbox_frag_spv.h"
@@ -150,12 +155,17 @@ typedef struct {
     int rbh_noncoherent;
     VkDeviceSize rb_bytes, rbh_bytes;   /* what the mappings actually hold */
     uint32_t rbh_w, rbh_h;          /* its size, taken at submit */
+#ifdef __ANDROID__
+    AHardwareBuffer *ahb;
+    VkImage ahb_img;
+    VkDeviceMemory ahb_mem;
+#endif
     int busy;                       /* submitted, read-back not released yet */
     /* RECOMP_VKR_GPUPROF: a timestamp after every draw of the frame */
     VkQueryPool qp;
     uint32_t nq;
     int qreset;
-    uint32_t npass;                 /* render passes begun in the frame */
+    uint32_t npass, ndraw, ndraw_vsh, nidx_tot; /* counters in the frame */
     struct VkrProfDraw *meta;
     /* Ordinary descriptor sets, where push descriptors are not available: one
      * pool, one cache per frame in flight, so a set is only rewritten after
@@ -206,6 +216,8 @@ struct VkrContext {
     VkPipelineLayout layout;
     VkShaderModule vs, fs, fs_wdepth, vs_vsh;  /* fs_wdepth: W-buffered draws */
     VkShaderModule fs_tags[2];                 /* fs, fs_wdepth with rider tags (TAGS) */
+    struct { uint32_t hash; VkShaderModule mod; } vsh_jit[128];
+    int nvsh_jit;
     int dual_src;                              /* dualSrcBlend enabled */
     int tags;                                  /* rider tags on: main-target draws write theirs to alpha */
 
@@ -222,6 +234,10 @@ struct VkrContext {
     } **pipes;
     int npipes, cappipes;
     int pipe_index[VKR_PIPE_INDEX];     /* open addressing: pipes[] index + 1, 0 = empty */
+    VkPipelineCache pipe_cache;
+    char pipe_cache_path[512];
+    volatile int pipe_cache_built;
+    int pipe_cache_saved;
     int spec, spec_sync;                /* RECOMP_VKR_SPEC (default 1), RECOMP_VKR_SPEC_SYNC */
     pthread_mutex_t pj_lock;
     pthread_cond_t pj_cond;
@@ -290,6 +306,10 @@ struct VkrContext {
         uint32_t w, h, sw, sh; float scale, scale_x, squeeze2d, squeeze_all, zmax;
         VkRect2D sc; uint32_t gsc[4]; int color_valid; VkSampleCountFlagBits samples;
     } main;
+#ifdef __ANDROID__
+    int has_ahb;
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID pfn_get_ahb_props;
+#endif
     VkImage resolved;
     VkDeviceMemory resolved_mem;
     VkImageView resolved_view;
@@ -340,6 +360,13 @@ struct VkrContext {
     /* vkr_draw_vsh: the constants and program last uploaded in this
      * recording, reused while unchanged. */
     uint32_t vsh_serial, vsh_const_off, vsh_prog_off, vsh_prog_hash, vsh_prog_n;
+    /* per-pass dynamic state & UBO cache */
+    VkPipeline last_pipe;
+    int state_valid, last_dt, last_dw, last_df, last_st_on;
+    uint32_t last_st_words[6];
+    float last_bc[4];
+    uint32_t ub_serial, last_ub_off;
+    uint8_t last_ub[sizeof ((VkrDrawState *)0)->u];
     /* RECOMP_VKR_GPUPROF=<ms> */
     double prof_thr, ts_period;
     unsigned prof_said;
@@ -1236,7 +1263,9 @@ static VkPipeline create_pipeline(VkrContext *c, const uint32_t *key)
     int blend = (int)key[0], gpu_vsh = (int)key[5], w_buffer = (int)(key[7] & 1u), i;
     uint32_t topology = key[6], write_mask = key[4];
 
-    stg[0].module = gpu_vsh ? c->vs_vsh : c->vs; stg[1].module = w_buffer ? c->fs_wdepth : c->fs;
+    stg[0].module = gpu_vsh >= 2 ? c->vsh_jit[gpu_vsh - 2].mod
+                  : (gpu_vsh ? c->vs_vsh : c->vs);
+    stg[1].module = w_buffer ? c->fs_wdepth : c->fs;
     if (key[7] & 16u)
         stg[1].module = c->fs_tags[w_buffer];
     for (i = 0; i < VKR_SPEC_WORDS; i++) {
@@ -1342,13 +1371,6 @@ static VkPipeline create_pipeline(VkrContext *c, const uint32_t *key)
         double t0 = vkr_now_ms();
         VkResult pr = pcache_graphics(c, &pi, &pipe);
         if (pr != VK_SUCCESS) {
-            /* A driver that refuses a pipeline leaves a black screen and one
-             * line saying so. Retry with the state a strict driver is most
-             * likely to be refusing dropped, in the order that loses the least:
-             * a draw without stencil still draws, a draw without depth draws in
-             * the wrong order, and a draw with no colour mask draws nothing.
-             * Every recovery and every final refusal is logged with the result
-             * code, because a driver says nothing else. */
             static const char *const dropped[] = {"stencil", "depth", "colour mask"};
             VkResult first = pr;
             VkPipelineDepthStencilStateCreateInfo d0 = ds;
@@ -1384,6 +1406,7 @@ static VkPipeline create_pipeline(VkrContext *c, const uint32_t *key)
                 return VK_NULL_HANDLE;
             }
         }
+        __atomic_add_fetch(&c->pipe_cache_built, 1, __ATOMIC_RELAXED);
         fprintf(stderr, "[VKR] pipeline: %.1f ms (blend %u %u/%u eq %u mask %X vsh %u topo %u wdepth %u"
                 " rc %u stages %u)\n", vkr_now_ms() - t0,
                 key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
@@ -1858,7 +1881,11 @@ VkrContext *vkr_create(void)
              * on every linear-filtered sampler -- the slopes are seen at
              * grazing angles, where plain filtering blurs a few metres ahead. */
             const char *e = getenv("RECOMP_ANISO");
+#ifdef __ANDROID__
+            float want = e && *e ? (float)atof(e) : 2.0f;
+#else
             float want = e && *e ? (float)atof(e) : 16.0f;
+#endif
             if (pf.samplerAnisotropy) {
                 /* enabled whatever was asked: the settings menu may turn it on */
                 en.samplerAnisotropy = VK_TRUE;
@@ -1874,6 +1901,7 @@ VkrContext *vkr_create(void)
             c->bc7 = 0;
         di.pEnabledFeatures = &en;
     }
+<<<<<<< HEAD
     {
         /* Both axes run whatever the pass path, and both have a fallback: a
          * driver that lacks them is described, not refused. */
@@ -1891,6 +1919,10 @@ VkrContext *vkr_create(void)
                 has_push = 1;
             if (!strcmp(ex[k].extensionName, "VK_EXT_extended_dynamic_state"))
                 has_eds = 1;
+#ifdef __ANDROID__
+            if (!strcmp(ex[k].extensionName, "VK_ANDROID_external_memory_android_hardware_buffer"))
+                c->has_ahb = 1;
+#endif
         }
         push_core = VK_API_VERSION_MAJOR(dev_api) > 1 || VK_API_VERSION_MINOR(dev_api) >= 4;
 #ifdef SSX3_VK_PUSH_DESC_EXT
@@ -1942,11 +1974,23 @@ VkrContext *vkr_create(void)
 #endif
         if (c->eds_ext)
             dev_exts[ndev_exts++] = "VK_EXT_extended_dynamic_state";
+#ifdef __ANDROID__
+        if (c->has_ahb)
+            dev_exts[ndev_exts++] = "VK_ANDROID_external_memory_android_hardware_buffer";
+#endif
         di.enabledExtensionCount = ndev_exts;
         di.ppEnabledExtensionNames = ndev_exts ? dev_exts : NULL;
     }
     di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi;
     if (vkCreateDevice(c->phys, &di, NULL, &c->dev) != VK_SUCCESS) goto fail;
+#ifdef __ANDROID__
+    if (c->has_ahb) {
+        c->pfn_get_ahb_props = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)
+            vkGetDeviceProcAddr(c->dev, "vkGetAndroidHardwareBufferPropertiesANDROID");
+        if (!c->pfn_get_ahb_props) c->has_ahb = 0;
+        fprintf(stderr, "[VKR] AHardwareBuffer zero-copy: %s\n", c->has_ahb ? "on" : "off");
+    }
+#endif
     if (c->push_desc) {
 #ifdef SSX3_VK_PUSH_DESC_EXT
         vkr_push_desc = (PFN_vkCmdPushDescriptorSetKHR)
@@ -1970,9 +2014,6 @@ VkrContext *vkr_create(void)
         pcache_open(c, &pp);
     }
 
-    /* The per-draw state setters: core names on Vulkan 1.3, the extension's
-     * spelling on the render pass path. Vulkan 1.1 has no other way to set
-     * depth and stencil state per draw. */
     p_set_depth_test = (PFN_vkCmdSetDepthTestEnable)
         vkr_devfn(c->dev, "vkCmdSetDepthTestEnable", "vkCmdSetDepthTestEnableEXT");
     p_set_depth_write = (PFN_vkCmdSetDepthWriteEnable)
@@ -2054,7 +2095,11 @@ VkrContext *vkr_create(void)
     {
         /* The NV2A's Z24S8 has a stencil buffer that SSX 3 uses (the snow
          * trail surfaces fix up depth through it); a format with stencil. */
+#ifdef __ANDROID__
+        static const VkFormat cand[] = {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT};
+#else
         static const VkFormat cand[] = {VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT};
+#endif
         int k;
         c->depth_fmt = VK_FORMAT_D32_SFLOAT;
         for (k = 0; k < 2; k++) {
@@ -2074,7 +2119,11 @@ VkrContext *vkr_create(void)
          * the GPU offers for colour, depth and stencil together. */
         VkPhysicalDeviceProperties pp;
         const char *e = getenv("RECOMP_MSAA");
+#ifdef __ANDROID__
+        int want = e && *e ? atoi(e) : 1;
+#else
         int want = e && *e ? atoi(e) : 4;
+#endif
         VkSampleCountFlags ok;
         vkGetPhysicalDeviceProperties(c->phys, &pp);
         ok = pp.limits.framebufferColorSampleCounts & pp.limits.framebufferDepthSampleCounts
@@ -2145,6 +2194,17 @@ static void free_target(VkrContext *c)
             vkFreeMemory(c->dev, c->fr[f].rbh_mem, NULL);
             c->fr[f].rbh = VK_NULL_HANDLE;
         }
+#ifdef __ANDROID__
+        if (c->fr[f].ahb_img) {
+            vkDestroyImage(c->dev, c->fr[f].ahb_img, NULL);
+            vkFreeMemory(c->dev, c->fr[f].ahb_mem, NULL);
+            c->fr[f].ahb_img = VK_NULL_HANDLE;
+        }
+        if (c->fr[f].ahb) {
+            AHardwareBuffer_release(c->fr[f].ahb);
+            c->fr[f].ahb = NULL;
+        }
+#endif
         c->fr[f].rbh_map = NULL;
         c->fr[f].rbh_bytes = 0;
     }
@@ -2271,6 +2331,42 @@ static void tex_evict_old(VkrContext *c, uint32_t age)
     tex_rehash(c);
 }
 
+/* Save the Vulkan pipeline cache atomically when new pipelines were built. */
+static void save_pipe_cache(VkrContext *c)
+{
+    int built;
+    size_t sz = 0;
+    void *data;
+    char tmp[528];
+    FILE *cf;
+    if (!c->pipe_cache || !c->pipe_cache_path[0])
+        return;
+    built = __atomic_load_n(&c->pipe_cache_built, __ATOMIC_RELAXED);
+    if (built == c->pipe_cache_saved)
+        return;
+    if (vkGetPipelineCacheData(c->dev, c->pipe_cache, &sz, NULL) != VK_SUCCESS || sz == 0)
+        return;
+    data = malloc(sz);
+    if (!data)
+        return;
+    if (vkGetPipelineCacheData(c->dev, c->pipe_cache, &sz, data) == VK_SUCCESS) {
+        snprintf(tmp, sizeof tmp, "%s.tmp", c->pipe_cache_path);
+        cf = fopen(tmp, "wb");
+        if (cf) {
+            if (fwrite(data, 1, sz, cf) == sz) {
+                fclose(cf);
+                rename(tmp, c->pipe_cache_path);
+                c->pipe_cache_saved = built;
+                VKRLOG("[VKR] saved pipeline cache (%zu bytes, %d built)\n", sz, built);
+            } else {
+                fclose(cf);
+                remove(tmp);
+            }
+        }
+    }
+    free(data);
+}
+
 void vkr_destroy(VkrContext *c)
 {
     if (!c) return;
@@ -2291,6 +2387,10 @@ void vkr_destroy(VkrContext *c)
         free(c->pipes[i]);
     }
     free(c->pipes);
+    if (c->pipe_cache) {
+        save_pipe_cache(c);
+        vkDestroyPipelineCache(c->dev, c->pipe_cache, NULL);
+    }
     for (int i = 0; i < c->nsamplers; i++)
         vkDestroySampler(c->dev, c->samplers[i].s, NULL);
     vkDestroyShaderModule(c->dev, c->vs, NULL);
@@ -2307,6 +2407,8 @@ void vkr_destroy(VkrContext *c)
     if (c->crt_fs) vkDestroyShaderModule(c->dev, c->crt_fs, NULL);
     for (int i = 0; i < 2; i++)
         if (c->fs_tags[i]) vkDestroyShaderModule(c->dev, c->fs_tags[i], NULL);
+    for (int i = 0; i < c->nvsh_jit; i++)
+        if (c->vsh_jit[i].mod) vkDestroyShaderModule(c->dev, c->vsh_jit[i].mod, NULL);
     if (c->sc_pipe) vkDestroyPipeline(c->dev, c->sc_pipe, NULL);
     if (c->sc_layout) vkDestroyPipelineLayout(c->dev, c->sc_layout, NULL);
     if (c->sc_dsl) vkDestroyDescriptorSetLayout(c->dev, c->sc_dsl, NULL);
@@ -2444,11 +2546,55 @@ int vkr_set_target(VkrContext *c, uint32_t w, uint32_t h, float zmax)
         c->fr[f].rb_map = (uint8_t *)map;
         c->fr[f].rb_bytes = (VkDeviceSize)w * h * 4;
         if (c->scale != 1.0f || c->scale_x != 1.0f) {
-            if (!make_buffer_ex(c, (VkDeviceSize)c->sw * c->sh * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                &c->fr[f].rbh, &c->fr[f].rbh_mem, &map, 1, &c->fr[f].rbh_noncoherent))
-                return 0;
-            c->fr[f].rbh_map = (uint8_t *)map;
-            c->fr[f].rbh_bytes = (VkDeviceSize)c->sw * c->sh * 4;
+#ifdef __ANDROID__
+            int ahb_ok = 0;
+            if (c->has_ahb) {
+                AHardwareBuffer_Desc desc = {0};
+                desc.width = c->sw; desc.height = c->sh; desc.layers = 1;
+                desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+                desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
+                if (AHardwareBuffer_allocate(&desc, &c->fr[f].ahb) == 0 && c->fr[f].ahb) {
+                    VkExternalMemoryImageCreateInfo emi = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+                    VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+                    emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+                    ii.pNext = &emi; ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+                    ii.extent.width = c->sw; ii.extent.height = c->sh; ii.extent.depth = 1;
+                    ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT;
+                    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+                    ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+                    if (vkCreateImage(c->dev, &ii, NULL, &c->fr[f].ahb_img) == VK_SUCCESS) {
+                        VkAndroidHardwareBufferPropertiesANDROID ap = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+                        if (c->pfn_get_ahb_props(c->dev, c->fr[f].ahb, &ap) == VK_SUCCESS) {
+                            VkMemoryDedicatedAllocateInfo dai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+                            VkImportAndroidHardwareBufferInfoANDROID iai = {VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID};
+                            VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                            int m = find_mem(c, ap.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                            if (m < 0) m = find_mem(c, ap.memoryTypeBits, 0);
+                            dai.image = c->fr[f].ahb_img;
+                            iai.pNext = &dai; iai.buffer = c->fr[f].ahb;
+                            ai.pNext = &iai; ai.allocationSize = ap.allocationSize; ai.memoryTypeIndex = (uint32_t)(m < 0 ? 0 : m);
+                            if (vkAllocateMemory(c->dev, &ai, NULL, &c->fr[f].ahb_mem) == VK_SUCCESS
+                                && vkBindImageMemory(c->dev, c->fr[f].ahb_img, c->fr[f].ahb_mem, 0) == VK_SUCCESS) {
+                                ahb_ok = 1;
+                            }
+                        }
+                    }
+                    if (!ahb_ok) {
+                        if (c->fr[f].ahb_img) { vkDestroyImage(c->dev, c->fr[f].ahb_img, NULL); c->fr[f].ahb_img = VK_NULL_HANDLE; }
+                        if (c->fr[f].ahb_mem) { vkFreeMemory(c->dev, c->fr[f].ahb_mem, NULL); c->fr[f].ahb_mem = VK_NULL_HANDLE; }
+                        AHardwareBuffer_release(c->fr[f].ahb); c->fr[f].ahb = NULL;
+                    }
+                }
+            }
+            if (!ahb_ok)
+#endif
+            {
+                if (!make_buffer_ex(c, (VkDeviceSize)c->sw * c->sh * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    &c->fr[f].rbh, &c->fr[f].rbh_mem, &map, 1, &c->fr[f].rbh_noncoherent))
+                    return 0;
+                c->fr[f].rbh_map = (uint8_t *)map;
+                c->fr[f].rbh_bytes = (VkDeviceSize)c->sw * c->sh * 4;
+            }
         }
     }
     if (c->scale != 1.0f || c->scale_x != 1.0f)
@@ -2573,11 +2719,14 @@ static int begin_cmd(VkrContext *c)
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     CK(vkBeginCommandBuffer(c->cmd, &bi));
     c->recording = 1;
+    c->fr[c->cur].npass = 0;
+    c->fr[c->cur].ndraw = 0;
+    c->fr[c->cur].ndraw_vsh = 0;
+    c->fr[c->cur].nidx_tot = 0;
     if (c->prof_thr > 0 && !c->fr[c->cur].qreset) {
         vkCmdResetQueryPool(c->cmd, c->fr[c->cur].qp, 0, VKR_PROF_MAX);
         c->fr[c->cur].qreset = 1;
         c->fr[c->cur].nq = 0;
-        c->fr[c->cur].npass = 0;
         prof_mark(c, NULL, 0, -1);
     }
     barrier(c, c->color, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -2799,6 +2948,8 @@ static void begin_pass(VkrContext *c)
     vkCmdSetScissor(c->cmd, 0, 1, &c->sc);
     c->in_pass = 1;
     c->color_valid = 1;
+    c->last_pipe = VK_NULL_HANDLE;
+    c->state_valid = 0;
 }
 
 static void end_pass(VkrContext *c)
@@ -3297,7 +3448,6 @@ static void set_stencil(VkrContext *c, const VkrDrawState *st)
 {
     VkStencilFaceFlags f = VK_STENCIL_FACE_FRONT_AND_BACK;
     int on = c->has_stencil && st->stencil_test;
-
     /* Enable and op are 1.3/EXT dynamic state; baked into the pipeline when the
      * driver has neither. The masks and the reference are core 1.0. */
     if (c->eds) {
@@ -3313,6 +3463,35 @@ static void set_stencil(VkrContext *c, const VkrDrawState *st)
     vkCmdSetStencilCompareMask(c->cmd, f, st->stencil_read_mask);
     vkCmdSetStencilWriteMask(c->cmd, f, on ? st->stencil_write_mask : 0);
     vkCmdSetStencilReference(c->cmd, f, st->stencil_ref);
+}
+
+static void bind_draw_state(VkrContext *c, VkPipeline pipe, const VkrDrawState *st)
+{
+    int dt = st->depth_test ? 1 : 0;
+    int dw = st->depth_write ? 1 : 0;
+    int df = st->depth_func >= 0x200 && st->depth_func <= 0x207 ? st->depth_func - 0x200 : VK_COMPARE_OP_LESS_OR_EQUAL;
+    if (c->last_pipe != pipe) {
+        vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        c->last_pipe = pipe;
+    }
+    if (!c->state_valid || c->last_dt != dt) {
+        vkCmdSetDepthTestEnable(c->cmd, dt ? VK_TRUE : VK_FALSE);
+        c->last_dt = dt;
+    }
+    if (!c->state_valid || c->last_dw != dw) {
+        vkCmdSetDepthWriteEnable(c->cmd, dw ? VK_TRUE : VK_FALSE);
+        c->last_dw = dw;
+    }
+    if (!c->state_valid || c->last_df != df) {
+        vkCmdSetDepthCompareOp(c->cmd, (VkCompareOp)df);
+        c->last_df = df;
+    }
+    set_stencil(c, st);
+    if (!c->state_valid || memcmp(c->last_bc, st->blend_color, sizeof c->last_bc)) {
+        vkCmdSetBlendConstants(c->cmd, st->blend_color);
+        memcpy(c->last_bc, st->blend_color, sizeof c->last_bc);
+    }
+    c->state_valid = 1;
 }
 
 int vkr_draw(VkrContext *c, const VkrVertex *v, uint32_t nverts,
@@ -3340,8 +3519,13 @@ int vkr_draw(VkrContext *c, const VkrVertex *v, uint32_t nverts,
     if (!c->in_pass) return 0;
     vb = (c->buf_used + 15) & ~15u;
     ib = vb + nverts * (uint32_t)sizeof *v;
-    ub = (ib + nidx * 4 + 255) & ~255u;
-    end = ub + (uint32_t)sizeof st->u;
+    if (c->ub_serial == c->upload_serial && !memcmp(&c->last_ub, &st->u, sizeof st->u)) {
+        ub = c->last_ub_off;
+        end = ib + nidx * 4;
+    } else {
+        ub = (ib + nidx * 4 + 255) & ~255u;
+        end = ub + (uint32_t)sizeof st->u;
+    }
     if (end > VKR_BUF_BYTES) {
         up_full(c, end - c->buf_used);
         return 0;
@@ -3353,7 +3537,7 @@ int vkr_draw(VkrContext *c, const VkrVertex *v, uint32_t nverts,
     c->up_draw += end - c->buf_used;
     c->buf_used = end;
 
-    vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    bind_draw_state(c, pipe, st);
     pcv[0] = 1.0f / (float)c->w; pcv[1] = 1.0f / (float)c->h;
     pcv[2] = 1.0f / c->zmax;
     pcv[3] = st->u.fog_enable ? st->u.fog_param[2] : 0.0f;
@@ -3414,6 +3598,8 @@ int vkr_draw(VkrContext *c, const VkrVertex *v, uint32_t nverts,
     vkCmdBindVertexBuffers(c->cmd, 0, 1, &c->buf, &off);
     vkCmdBindIndexBuffer(c->cmd, c->buf, ib, VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(c->cmd, nidx, 1, 0, 0, 0);
+    c->fr[c->cur].ndraw++;
+    c->fr[c->cur].nidx_tot += nidx;
     prof_mark(c, st, nidx, 0);
     return 1;
 }
@@ -3422,6 +3608,35 @@ int vkr_draw(VkrContext *c, const VkrVertex *v, uint32_t nverts,
  * nverts x nin float4 inputs; prog is nins x 8 words (nv2a_vsh_export);
  * consts the 192 constants. The program and constants are uploaded once per
  * recording while they stay the same. */
+static int get_vsh_jit(VkrContext *c, const uint32_t *prog, uint32_t nins, uint32_t prog_hash)
+{
+    int i;
+    size_t words = 0;
+    uint32_t *spv;
+    VkShaderModuleCreateInfo sm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    VkShaderModule mod = VK_NULL_HANDLE;
+    for (i = 0; i < c->nvsh_jit; i++)
+        if (c->vsh_jit[i].hash == prog_hash)
+            return i + 2;
+    if (c->nvsh_jit >= 128)
+        return 1;
+    spv = vsh_spv_compile(prog, nins, &words);
+    if (!spv)
+        return 1;
+    sm.codeSize = words * 4;
+    sm.pCode = spv;
+    if (vkCreateShaderModule(c->dev, &sm, NULL, &mod) != VK_SUCCESS)
+        mod = VK_NULL_HANDLE;
+    free(spv);
+    if (!mod)
+        return 1;
+    i = c->nvsh_jit++;
+    c->vsh_jit[i].hash = prog_hash;
+    c->vsh_jit[i].mod = mod;
+    VKRLOG("[VKR] VSH JIT #%d: hash %08X (%u ins -> %zu words)\n", i, prog_hash, nins, words);
+    return i + 2;
+}
+
 int vkr_draw_vsh(VkrContext *c, const float *in, uint32_t nverts, uint32_t nin,
                  const uint32_t *prog, uint32_t nins, uint32_t prog_hash,
                  const float (*consts)[4], const uint32_t *idx, uint32_t nidx,
@@ -3436,7 +3651,7 @@ int vkr_draw_vsh(VkrContext *c, const float *in, uint32_t nverts, uint32_t nin,
     VkDescriptorBufferInfo bi, sb;
     VkWriteDescriptorSet w[3];
 
-    pipe = get_pipeline(c, st, 1);
+    pipe = get_pipeline(c, st, get_vsh_jit(c, prog, nins, prog_hash));
     if (!pipe) return 0;
     if (!c->white) {
         static const uint32_t white = 0xFFFFFFFFu;
@@ -3464,8 +3679,13 @@ int vkr_draw_vsh(VkrContext *c, const float *in, uint32_t nverts, uint32_t nin,
     }
     vb = end;
     ib = vb + in_bytes;
-    ub = (ib + nidx * 4 + 255) & ~255u;
-    end = ub + (uint32_t)sizeof st->u;
+    if (c->ub_serial == c->upload_serial && !memcmp(&c->last_ub, &st->u, sizeof st->u)) {
+        ub = c->last_ub_off;
+        end = ib + nidx * 4;
+    } else {
+        ub = (ib + nidx * 4 + 255) & ~255u;
+        end = ub + (uint32_t)sizeof st->u;
+    }
     if (end > VKR_BUF_BYTES) {
         up_full(c, end - c->buf_used);
         return 0;
@@ -3487,7 +3707,7 @@ int vkr_draw_vsh(VkrContext *c, const float *in, uint32_t nverts, uint32_t nin,
     c->up_draw += end - c->buf_used;
     c->buf_used = end;
 
-    vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    bind_draw_state(c, pipe, st);
     pcv[0] = 1.0f / (float)c->w; pcv[1] = 1.0f / (float)c->h;
     pcv[2] = 1.0f / c->zmax;
     pcv[3] = st->u.fog_enable ? st->u.fog_param[2] : 0.0f;
@@ -3549,6 +3769,9 @@ int vkr_draw_vsh(VkrContext *c, const float *in, uint32_t nverts, uint32_t nin,
     vkCmdSetBlendConstants(c->cmd, st->blend_color);
     vkCmdBindIndexBuffer(c->cmd, c->buf, ib, VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(c->cmd, nidx, 1, 0, 0, 0);
+    c->fr[c->cur].ndraw++;
+    c->fr[c->cur].ndraw_vsh++;
+    c->fr[c->cur].nidx_tot += nidx;
     prof_mark(c, st, nidx, 1);
     return 1;
 }
@@ -3956,14 +4179,53 @@ int vkr_flip_submit(VkrContext *c)
         /* The full image for the presenter, and a filtered guest-size copy
          * for guest memory (what the title and the screenshots read). */
         VkImageBlit bl = {0};
+        VkImage src_full = frame;
         cp.imageExtent.width = c->sw; cp.imageExtent.height = c->sh;
         if (c->crt_in) {
             crt_pass(c, frame);
-            vkCmdCopyImageToBuffer(c->cmd, c->crt_out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            src_full = c->crt_out;
+        }
+#ifdef __ANDROID__
+        if (c->fr[slot].ahb_img) {
+            VkImageBlit abl = {0};
+            barrier(c, c->fr[slot].ahb_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            abl.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; abl.srcSubresource.layerCount = 1;
+            abl.dstSubresource = abl.srcSubresource;
+            abl.srcOffsets[1].x = (int32_t)c->sw; abl.srcOffsets[1].y = (int32_t)c->sh; abl.srcOffsets[1].z = 1;
+            abl.dstOffsets[1].x = (int32_t)c->sw; abl.dstOffsets[1].y = (int32_t)c->sh; abl.dstOffsets[1].z = 1;
+            vkCmdBlitImage(c->cmd, src_full, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           c->fr[slot].ahb_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &abl, VK_FILTER_NEAREST);
+            barrier(c, c->fr[slot].ahb_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
+        } else {
+            vkCmdCopyImageToBuffer(c->cmd, src_full, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    c->fr[slot].rbh, 1, &cp);
-        } else
-            vkCmdCopyImageToBuffer(c->cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                   c->fr[slot].rbh, 1, &cp);
+            barrier(c, c->down, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            bl.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; bl.srcSubresource.layerCount = 1;
+            bl.dstSubresource = bl.srcSubresource;
+            bl.srcOffsets[1].x = (int32_t)c->sw; bl.srcOffsets[1].y = (int32_t)c->sh; bl.srcOffsets[1].z = 1;
+            bl.dstOffsets[1].x = (int32_t)c->w;  bl.dstOffsets[1].y = (int32_t)c->h;  bl.dstOffsets[1].z = 1;
+            vkCmdBlitImage(c->cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           c->down, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+            barrier(c, c->down, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            cp.imageExtent.width = c->w; cp.imageExtent.height = c->h;
+            vkCmdCopyImageToBuffer(c->cmd, c->down, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   c->fr[slot].rb, 1, &cp);
+        }
+#else
+        vkCmdCopyImageToBuffer(c->cmd, src_full, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               c->fr[slot].rbh, 1, &cp);
         barrier(c, c->down, VK_IMAGE_ASPECT_COLOR_BIT,
                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
@@ -3981,6 +4243,7 @@ int vkr_flip_submit(VkrContext *c)
         cp.imageExtent.width = c->w; cp.imageExtent.height = c->h;
         vkCmdCopyImageToBuffer(c->cmd, c->down, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                c->fr[slot].rb, 1, &cp);
+#endif
     }
     barrier(c, c->color, VK_IMAGE_ASPECT_COLOR_BIT,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -4001,8 +4264,10 @@ int vkr_flip_submit(VkrContext *c)
     c->up_tex = c->up_hd = c->up_draw = 0;
     c->up_full_said = 0;
     c->upload_serial++;
-    if (++c->flip_serial % 120 == 0)     /* every ~2 s: textures unused for 5 s */
+    if (++c->flip_serial % 120 == 0) {   /* every ~2 s: textures unused for 5 s */
         tex_evict_old(c, 300);
+        save_pipe_cache(c);
+    }
     if (c->tex_bytes > (768ull << 20) || c->purge_req) {  /* drop the cache once nothing is in flight */
         c->purge_req = 0;
         vkDeviceWaitIdle(c->dev);
@@ -4018,6 +4283,10 @@ const uint8_t *vkr_frame_pixels(VkrContext *c, int slot)
         return NULL;
     g_vkr_wait_ms = vkr_now_ms() - w0;
     prof_report(c, slot);
+#ifdef __ANDROID__
+    if (c->fr[slot].ahb_img)
+        return NULL;
+#endif
     if (!c->fr[slot].rb_map || (VkDeviceSize)c->main.w * c->main.h * 4 > c->fr[slot].rb_bytes) {
         static int said;
         if (!said++)
@@ -4057,6 +4326,20 @@ const uint8_t *vkr_frame_pixels_full(VkrContext *c, int slot, uint32_t *w, uint3
     }
     *w = c->fr[slot].rbh_w; *h = c->fr[slot].rbh_h;
     return c->fr[slot].rbh_map;
+}
+
+void *vkr_frame_ahb(VkrContext *c, int slot, uint32_t *w, uint32_t *h)
+{
+#ifdef __ANDROID__
+    if ((c->scale == 1.0f && c->scale_x == 1.0f) || !c->fr[slot].ahb)
+        return NULL;
+    *w = c->cur_off >= 0 ? c->main.sw : c->sw;
+    *h = c->cur_off >= 0 ? c->main.sh : c->sh;
+    return c->fr[slot].ahb;
+#else
+    (void)c; (void)slot; (void)w; (void)h;
+    return NULL;
+#endif
 }
 
 void vkr_frame_release(VkrContext *c, int slot)
