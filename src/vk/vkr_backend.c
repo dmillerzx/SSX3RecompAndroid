@@ -497,13 +497,18 @@ static void *flip_thread(void *unused)
             continue;
         }
         px = vkr_frame_pixels(s_vk, j.slot);
-<<<<<<< HEAD
         if (px)
             hf_check(j.slot, 0);
-        if (px) {
-            uint8_t *surf = (uint8_t *)xbox_GuestToHost(j.offset);
-            uint32_t fw, fh;
-            const uint8_t *full;
+        {
+            uint32_t fw = 0, fh = 0;
+            void *ahb = vkr_frame_ahb(s_vk, j.slot, &fw, &fh);
+            if (ahb && !j.shot) {
+                xbox_FramebufferPublishAHB(ahb, fw, fh);
+                ssx3_FramesPresented++;
+                vkr_frame_published();
+            } else if (px) {
+                uint8_t *surf = (uint8_t *)xbox_GuestToHost(j.offset);
+                const uint8_t *full;
             for (y = 0; y < j.h; y++)
                 memcpy(surf + (size_t)(j.y + y) * j.pitch + (size_t)j.x * 4,
                        px + (size_t)y * j.w * 4, (size_t)j.w * 4);
@@ -557,17 +562,7 @@ static void *flip_thread(void *unused)
                     }
                 }
             }
-            {
-                void *ahb = vkr_frame_ahb(s_vk, j.slot, &fw, &fh);
-                if (ahb && !j.shot) {
-                    xbox_FramebufferPublishAHB(ahb, fw, fh);
-                    ssx3_FramesPresented++;
-                    vkr_frame_published();
-                    full = NULL;
-                } else {
-                    full = vkr_frame_pixels_full(s_vk, j.slot, &fw, &fh);
-                }
-            }
+            full = vkr_frame_pixels_full(s_vk, j.slot, &fw, &fh);
             if (full) {
                 {
                     static int dumped, said;
@@ -596,15 +591,14 @@ static void *flip_thread(void *unused)
                         fprintf(stderr, "[VKR] dumped %s: %ux%u\n", path, fw, fh);
                     }
                 }
-                xbox_FramebufferPublishImage((const uint32_t *)full, fw, fh);
-                ssx3_FramesPresented++;
-                vkr_frame_published();
                 xbox_FramebufferPublishImageVbl((const uint32_t *)full, fw, fh, j.vblank_ms);
                 ssx3_FramesPresented++;
+                vkr_frame_published();
                 record_frame(full, fw, fh);
             }
             if (full && j.shot)
                 mbtest_write(&j, full, fw, fh);
+            }
         }
         pthread_mutex_lock(&s_job_lock);
         s_job_head = (s_job_head + 1) % 4;
