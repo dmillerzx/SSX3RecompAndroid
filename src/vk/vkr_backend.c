@@ -12,6 +12,9 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
@@ -53,9 +56,16 @@ static void stats_tick(void)
     if (!last) last = t;
     if (t - last < 1000.0)
         return;
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "SSX3PERF",
+            "[VKRSTAT] draws %u tex-creates %u flips %u | ms/s: draw-total %.0f lookup+hash %.0f"
+            " decode+upload %.0f vkr_draw %.0f flip %.0f", s_n[0], s_n[1], s_n[2],
+            s_t[0], s_t[1], s_t[2], s_t[3], s_t[4]);
+#else
     fprintf(stderr, "[VKRSTAT] draws %u tex-creates %u flips %u | ms/s: draw-total %.0f lookup+hash %.0f"
             " decode+upload %.0f (decode %.0f, hd+create %.0f, of it %u vkAllocateMemory %.0f) vkr_draw %.0f flip %.0f\n", s_n[0], s_n[1], s_n[2],
             s_t[0], s_t[1], s_t[2], s_t[6], s_t[7], g_vkr_allocs, g_vkr_alloc_ms, s_t[3], s_t[4]);
+#endif
     g_vkr_alloc_ms = 0; g_vkr_allocs = 0;
     memset(s_t, 0, sizeof s_t); memset(s_n, 0, sizeof s_n);
     last = t;
@@ -76,11 +86,12 @@ extern void xbox_FramebufferPublishShared(int tex, uint32_t w, uint32_t h, doubl
 extern double xbox_FrameVblankPop(void);
 extern void xbox_FrameVblankFlush(void);
 extern double xbox_VblankLastEdgeMs(void);
-
+extern void xbox_FramebufferPublishAHB(void *ahb, uint32_t w, uint32_t h);
 /* Diagnostic counters for the frame-stall watchdog in thread_dump.c: the first
  * tells whether the guest is still submitting frames, the second whether the
  * presenter is still publishing them. */
 volatile unsigned long ssx3_JobsSubmitted, ssx3_FramesPresented;
+extern void xbox_FramebufferPublishAHB(void *ahb, uint32_t w, uint32_t h);
 extern int ssx3_WidescreenNow(void);
 extern int ssx3_InGame(void);
 extern int ssx3_InGameMenuUp(void);
@@ -486,6 +497,7 @@ static void *flip_thread(void *unused)
             continue;
         }
         px = vkr_frame_pixels(s_vk, j.slot);
+<<<<<<< HEAD
         if (px)
             hf_check(j.slot, 0);
         if (px) {
@@ -545,7 +557,17 @@ static void *flip_thread(void *unused)
                     }
                 }
             }
-            full = vkr_frame_pixels_full(s_vk, j.slot, &fw, &fh);
+            {
+                void *ahb = vkr_frame_ahb(s_vk, j.slot, &fw, &fh);
+                if (ahb && !j.shot) {
+                    xbox_FramebufferPublishAHB(ahb, fw, fh);
+                    ssx3_FramesPresented++;
+                    vkr_frame_published();
+                    full = NULL;
+                } else {
+                    full = vkr_frame_pixels_full(s_vk, j.slot, &fw, &fh);
+                }
+            }
             if (full) {
                 {
                     static int dumped, said;
