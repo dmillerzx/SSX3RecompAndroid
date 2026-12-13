@@ -1008,9 +1008,12 @@ static void signals_log(int sig, siginfo_t *si, uintptr_t pc)
 
     if (!s_sig_log_path[0])
         return;
-    /* After the first 2000 entries, handled device faults are dropped: they
-     * arrive hundreds a second and would bury the one that matters. */
-    if (lines > 2000 && code == 2)
+    /* Cap total logged entries: handled device faults arrive with both
+     * code == 1 (SEGV_MAPERR, unbacked guest/MMIO) and code == 2 (SEGV_ACCERR)
+     * hundreds of thousands of times per run and would otherwise saturate
+     * storage with multi-GB open/write/close traffic. Unclaimed crashes still
+     * write full diagnostics to crash.txt. */
+    if (lines >= 2000)
         return;
     lines++;
     p = sig_put_str(p, "sig=");

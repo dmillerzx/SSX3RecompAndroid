@@ -2107,8 +2107,8 @@ VkrContext *vkr_create(void)
         c->pfn_get_ahb_props = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)
             vkGetDeviceProcAddr(c->dev, "vkGetAndroidHardwareBufferPropertiesANDROID");
         if (!c->pfn_get_ahb_props) c->has_ahb = 0;
-        fprintf(stderr, "[VKR] AHardwareBuffer zero-copy: %s\n", c->has_ahb ? "on" : "off");
     }
+    fprintf(stderr, "[VKR] AHardwareBuffer zero-copy: %s\n", c->has_ahb ? "on" : "off");
 #endif
     if (c->push_desc) {
 #ifdef SSX3_VK_PUSH_DESC_EXT
@@ -3578,6 +3578,16 @@ static void set_stencil(VkrContext *c, const VkrDrawState *st)
 {
     VkStencilFaceFlags f = VK_STENCIL_FACE_FRONT_AND_BACK;
     int on = c->has_stencil && st->stencil_test;
+    uint32_t words[6] = {
+        (uint32_t)on, (uint32_t)st->stencil_fail, (uint32_t)st->stencil_zpass,
+        (uint32_t)st->stencil_zfail, (uint32_t)st->stencil_func,
+        (uint32_t)(on ? st->stencil_write_mask : 0)
+            ^ ((uint32_t)st->stencil_read_mask << 8)
+            ^ ((uint32_t)st->stencil_ref << 16)
+    };
+    if (c->state_valid && !memcmp(c->last_st_words, words, sizeof words))
+        return;
+    memcpy(c->last_st_words, words, sizeof words);
     /* Enable and op are 1.3/EXT dynamic state; baked into the pipeline when the
      * driver has neither. The masks and the reference are core 1.0. */
     if (c->eds) {
@@ -3663,7 +3673,12 @@ int vkr_draw(VkrContext *c, const VkrVertex *v, uint32_t nverts,
     off = vb;
     memcpy(c->buf_map + vb, v, nverts * sizeof *v);
     memcpy(c->buf_map + ib, idx, nidx * 4);
-    memcpy(c->buf_map + ub, &st->u, sizeof st->u);
+    if (c->ub_serial != c->upload_serial || ub != c->last_ub_off) {
+        memcpy(c->buf_map + ub, &st->u, sizeof st->u);
+        memcpy(&c->last_ub, &st->u, sizeof st->u);
+        c->last_ub_off = ub;
+        c->ub_serial = c->upload_serial;
+    }
     c->up_draw += end - c->buf_used;
     c->buf_used = end;
 
@@ -3860,7 +3875,12 @@ int vkr_draw_vsh(VkrContext *c, const float *in, uint32_t nverts, uint32_t nin,
     }
     memcpy(c->buf_map + vb, in, in_bytes);
     memcpy(c->buf_map + ib, idx, nidx * 4);
-    memcpy(c->buf_map + ub, &st->u, sizeof st->u);
+    if (c->ub_serial != c->upload_serial || ub != c->last_ub_off) {
+        memcpy(c->buf_map + ub, &st->u, sizeof st->u);
+        memcpy(&c->last_ub, &st->u, sizeof st->u);
+        c->last_ub_off = ub;
+        c->ub_serial = c->upload_serial;
+    }
     c->up_draw += end - c->buf_used;
     c->buf_used = end;
 
