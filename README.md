@@ -8,9 +8,18 @@
     <img src="https://img.shields.io/badge/Platform-Android%20arm64--v8a-blue?style=for-the-badge&logo=android" alt="Platform: Android arm64-v8a">
   </a>
   <img src="https://img.shields.io/badge/Graphics-Vulkan%201.1%2B%201080p%2060FPS-red?style=for-the-badge&logo=vulkan" alt="Vulkan 1.1+ 1080p 60FPS">
-  <img src="https://img.shields.io/badge/Updates-Obtainium%20Ready-purple?style=for-the-badge" alt="Obtainium Ready">
+  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/dmillerzx/SSX3RecompAndroid">
+    <img src="https://img.shields.io/badge/Updates-Obtainium%20Ready-purple?style=for-the-badge" alt="Obtainium Ready">
+  </a>
   <a href="https://github.com/dmillerzx/SSX3RecompAndroid/releases">
     <img src="https://img.shields.io/github/downloads/dmillerzx/SSX3RecompAndroid/total?style=for-the-badge&color=teal" alt="Total Downloads">
+  </a>
+  <img src="https://img.shields.io/badge/Verified-Retroid%20Pocket%205-blueviolet?style=for-the-badge" alt="Verified on Retroid Pocket 5">
+  <a href="https://github.com/dmillerzx/SSX3RecompAndroid/blob/main/LICENSE">
+    <img src="https://img.shields.io/github/license/dmillerzx/SSX3RecompAndroid?style=for-the-badge&color=lightgrey" alt="License">
+  </a>
+  <a href="https://playported.com/ports/1080-ssx-3/">
+    <img src="https://playported.com/badge.svg" alt="Listed on PlayPorted">
   </a>
 </p>
 
