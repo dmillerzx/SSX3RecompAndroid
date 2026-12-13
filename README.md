@@ -21,6 +21,10 @@
   <a href="https://playported.com/ports/1080-ssx-3/">
     <img src="https://playported.com/badge.svg" alt="Listed on PlayPorted">
   </a>
+  <img src="https://img.shields.io/badge/Game%20Data-BYOD%20Required-blue?style=for-the-badge" alt="BYOD Required">
+  <a href="https://github.com/sponsors/dmillerzx">
+    <img src="https://img.shields.io/badge/Sponsor-%40dmillerzx-pink?style=for-the-badge&logo=githubsponsors" alt="Sponsor @dmillerzx">
+  </a>
 </p>
 
 > [!NOTE]
