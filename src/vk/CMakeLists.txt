@@ -90,3 +90,4 @@ if(ANDROID)
     target_link_libraries(vkr_selftest PRIVATE log)
 endif()
 target_sources(vkr_selftest PRIVATE ../log.c ../gpu_profile.c)   # vkr.c logs through log_msg, and classifies the device
+target_include_directories(vkr_selftest PRIVATE "${CMAKE_BINARY_DIR}")
