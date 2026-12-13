@@ -114,7 +114,11 @@ unsigned g_vkr_tex_made;
  * fit waits for the next frame; the original texture shows until then. */
 #define VKR_DRAW_RESERVE (12u << 20)
 
+#ifdef __ANDROID__
+#define VKR_FRAMES 3                    /* triple-buffer AHB/fence pipeline */
+#else
 #define VKR_FRAMES 2                    /* frames in flight */
+#endif
 #define VKR_SPEC_WORDS 39               /* xbox.frag SPEC + S0..S37 */
 #define VKR_PIPE_WORDS 9                /* key words before the specialization */
 #define VKR_PIPE_INDEX 8192
@@ -1901,7 +1905,6 @@ VkrContext *vkr_create(void)
             c->bc7 = 0;
         di.pEnabledFeatures = &en;
     }
-<<<<<<< HEAD
     {
         /* Both axes run whatever the pass path, and both have a fallback: a
          * driver that lacks them is described, not refused. */

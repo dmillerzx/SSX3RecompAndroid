@@ -62,6 +62,7 @@ static void stats_tick(void)
     fprintf(stderr, "[VKRSTAT] draws %u tex-creates %u flips %u | ms/s: draw-total %.0f lookup+hash %.0f"
             " decode+upload %.0f (decode %.0f, hd+create %.0f) vkr_draw %.0f flip %.0f\n", s_n[0], s_n[1], s_n[2],
             s_t[0], s_t[1], s_t[2], s_t[6], s_t[7], s_t[3], s_t[4]);
+#endif
     memset(s_t, 0, sizeof s_t); memset(s_n, 0, sizeof s_n);
     last = t;
 }
