@@ -8,7 +8,7 @@
     android:versionName="0.1"
     android:installLocation="auto">
 
-    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34" />
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
 
     <!-- The renderer is Vulkan (offscreen NV2A executor); SDL presents it.
          Not required so the APK installs on devices without it too. -->
@@ -30,9 +30,16 @@
     <application
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
+        android:appCategory="game"
+        android:supportsPerformanceGameMode="true"
+        android:supportsBatteryGameMode="true"
         android:allowBackup="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:hasFragileUserData="true"
         android:theme="@style/AppTheme"
-        android:hardwareAccelerated="true">
+        android:hardwareAccelerated="true"
+        android:extractNativeLibs="true">
 
         <activity android:name="com.douglashalse.ssx3.LauncherActivity"
             android:label="@string/app_name"
@@ -49,7 +56,7 @@
             android:screenOrientation="sensorLandscape"
             android:exported="false" />
 
-        <activity android:name="org.libsdl.app.SDLActivity"
+        <activity android:name="com.douglashalse.ssx3.GameActivity"
             android:label="@string/app_name"
             android:alwaysRetainTaskState="true"
             android:launchMode="singleInstance"

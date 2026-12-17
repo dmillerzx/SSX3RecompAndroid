@@ -28,8 +28,13 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <pthread.h>
-#if !defined(__EMSCRIPTEN__)
+#if defined(__APPLE__)
+#include <mach/mach.h>
+/* Darwin: no gettid/tgkill and no /proc; walk the task's Mach threads. */
+#define HOST_TID() ((long)pthread_mach_thread_np(pthread_self()))
+#elif !defined(__EMSCRIPTEN__)
 #include <sys/syscall.h>
+#define HOST_TID() ((long)syscall(SYS_gettid))
 #endif
 #if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
 /* Bionic has no execinfo.h (no backtrace()): on Android the dumps keep the
@@ -40,24 +45,19 @@
 
 #include "recomp/gen/recomp_types.h"
 extern void print_guest_stack(void);
-/* Bionic sends an app's stderr nowhere and log_pump_start() is Windows-only, so
- * every line this file prints has to reach the log itself or it is lost. */
-#if defined(__ANDROID__)
-#include <android/log.h>
+/* stderr is the port's log pipe on every platform: on Android sdl_main.c's
+ * reader hands each line to log.c's pump (grade, level filter, stderr.log and
+ * logcat), so these lines follow RECOMP_LOG_LEVEL like the rest. */
+#include <stdio.h>
 #include <stdarg.h>
 static void wd_print(const char *fmt, ...)
 {
-    char b[512];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(b, sizeof b, fmt, ap);
+    vfprintf(stderr, fmt, ap);
     va_end(ap);
-    __android_log_print(ANDROID_LOG_INFO, "SSX3", "%s", b);
 }
 #define WD_PRINT(...) wd_print(__VA_ARGS__)
-#else
-#define WD_PRINT(...) WD_PRINT(__VA_ARGS__)
-#endif
 
 
 #if defined(__EMSCRIPTEN__)
@@ -79,7 +79,7 @@ static void dump_handler(int sig)
 
     (void)sig;
     WD_PRINT("[THREAD %ld] eax=%08X ecx=%08X edx=%08X ebx=%08X esp=%08X esi=%08X edi=%08X\n",
-            (long)syscall(SYS_gettid), g_eax, g_ecx, g_edx, g_ebx, g_esp, g_esi, g_edi);
+            HOST_TID(), g_eax, g_ecx, g_edx, g_ebx, g_esp, g_esi, g_edi);
     print_guest_stack();
 #ifdef SSX3_HAVE_BACKTRACE
     n = backtrace(bt, 48);
@@ -91,6 +91,32 @@ static void dump_handler(int sig)
 static volatile sig_atomic_t s_dump_req;
 
 static void usr1_handler(int sig) { (void)sig; s_dump_req = 1; }
+
+static void dump_one(long tid, void (*kick)(long))
+{
+    int waited = 0;
+
+    s_dump_done = 0;
+    kick(tid);
+    while (!s_dump_done && waited++ < 100)
+        usleep(10000);
+    if (!s_dump_done)
+        fprintf(stderr, "[THREAD %ld] no response (blocked signals?)\n", tid);
+}
+
+#if defined(__APPLE__)
+static void kick_mach(long tid)
+{
+    pthread_t pt = pthread_from_mach_thread_np((mach_port_t)tid);
+    if (pt)
+        pthread_kill(pt, SIGUSR2);
+}
+#else
+static void kick_tgkill(long tid)
+{
+    syscall(SYS_tgkill, getpid(), tid, SIGUSR2);
+}
+#endif
 
 /* Every thread's own view from /proc: the signal dump has guest registers only
  * for guest threads, so on device this is what shows which one is burning CPU
@@ -147,31 +173,66 @@ static void dump_tasks(void)
     closedir(d);
 }
 
+/* The game's disc-problem halt (docs/ea930-halt-notes.md): eagl's retry
+ * budget runs out, sub_000E9680 sets 0x3716C0, and sub_000EA930 draws the
+ * message and spins holding the renderer lock, so every later present
+ * blocks. Printed with each dump so a black-screen report says why. */
+static int guest_readable(uint32_t va)
+{
+    return (va >= 0x00010000u && va < 0x00400000u)
+        || (va >= 0x80000000u && va < 0x84000000u);
+}
+
+static void halt_dump(void)
+{
+    uint32_t flag = 0, retries = 0, cb = 0, drive = 0;
+
+    if (guest_readable(0x003716C0u)) flag = MEM8(0x003716C0u);
+    if (guest_readable(0x00334E68u)) retries = MEM32(0x00334E68u);
+    if (guest_readable(0x00334E54u)) cb = MEM32(0x00334E54u);
+    if (guest_readable(0x00334E70u)) drive = MEM32(0x00334E70u);
+    WD_PRINT("[HALT] 0x3716C0=%u eagl retries=0x334E68=%u cb=0x334E54=%08X drive=0x334E70=%08X%s\n",
+            (unsigned)flag, (unsigned)retries, (unsigned)cb, (unsigned)drive,
+            flag ? "  the game raised the disc-problem halt (eagl retries exhausted)" : "");
+}
+
 static void dump_all(const char *why)
 {
-    long self = (long)syscall(SYS_gettid);
-    DIR *d;
-    struct dirent *e;
+    long self = HOST_TID();
     extern void ssx3_StreamDump(void);
 
     WD_PRINT("[THREADS] ---- dump (%s) ----\n", why);
-    d = opendir("/proc/self/task");
-    while (d && (e = readdir(d))) {
-        long tid = atol(e->d_name);
-        int waited = 0;
+#if defined(__APPLE__)
+    {
+        thread_act_array_t list;
+        mach_msg_type_number_t n = 0, i;
 
-        if (tid <= 0 || tid == self)
-            continue;
-        s_dump_done = 0;
-        syscall(SYS_tgkill, getpid(), tid, SIGUSR2);
-        while (!s_dump_done && waited++ < 100)
-            usleep(10000);
-        if (!s_dump_done)
-            WD_PRINT("[THREAD %ld] no response (blocked signals?)\n", tid);
+        if (task_threads(mach_task_self(), &list, &n) == KERN_SUCCESS) {
+            for (i = 0; i < n; i++) {
+                if ((long)list[i] != self && pthread_from_mach_thread_np(list[i]))
+                    dump_one((long)list[i], kick_mach);
+                mach_port_deallocate(mach_task_self(), list[i]);
+            }
+            vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof(*list));
+        }
     }
-    if (d)
-        closedir(d);
+#else
+    {
+        DIR *d = opendir("/proc/self/task");
+        struct dirent *e;
+
+        while (d && (e = readdir(d))) {
+            long tid = atol(e->d_name);
+            if (tid <= 0 || tid == self)
+                continue;
+            dump_one(tid, kick_tgkill);
+        }
+        if (d)
+            closedir(d);
+    }
+#endif
     ssx3_StreamDump();
+    halt_dump();
     dump_tasks();
     WD_PRINT("[THREADS] ---- end ----\n");
     fflush(stderr);
@@ -310,6 +371,10 @@ void ssx3_StackOfThread(unsigned long tid, const char *why)
 #include <string.h>
 #include "recomp/gen/recomp_types.h"   /* the thread-local guest registers */
 
+/* The POSIX side's WD_PRINT (logcat on Android, stderr elsewhere) is defined
+ * above; the Windows side prints to stderr. */
+#define WD_PRINT(...) fprintf(stderr, __VA_ARGS__)
+
 extern ULONG _tls_index;
 
 #define TD_MAX_THREADS 64
@@ -444,6 +509,23 @@ void ssx3_StackOfThread(unsigned long tid, const char *why)
 
 static char s_mem_spec[512];  /* from the trigger file, if it had content */
 
+/* See the POSIX side: the disc-problem halt flag (docs/ea930-halt-notes.md). */
+static void halt_dump(void)
+{
+    uint32_t flag = 0, retries = 0, cb = 0, drive = 0;
+
+    __try {
+        flag = MEM8(0x003716C0u);
+        retries = MEM32(0x00334E68u);
+        cb = MEM32(0x00334E54u);
+        drive = MEM32(0x00334E70u);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    WD_PRINT("[HALT] 0x3716C0=%u eagl retries=0x334E68=%u cb=0x334E54=%08X drive=0x334E70=%08X%s\n",
+            (unsigned)flag, (unsigned)retries, (unsigned)cb, (unsigned)drive,
+            flag ? "  the game raised the disc-problem halt (eagl retries exhausted)" : "");
+}
+
 static unsigned long g_cpu_tid, g_cpu_ms;
 static long g_cpu_waiting;
 static char g_draw_info[200];
@@ -565,6 +647,7 @@ static void td_dump(const char *why)
         extern void ssx3_StrmTraceDump(void);
         ssx3_JobTraceDump();
         ssx3_StreamDump();
+        halt_dump();
         ssx3_StrmTraceDump();
     }
     WD_PRINT("[THREADS-END]\n");   /* tools/race_test.ps1 waits for this */

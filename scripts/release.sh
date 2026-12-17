@@ -33,7 +33,7 @@ while [ $# -gt 1 ]; do
 done
 
 REPO=${REPO:-DouglasHalse/SSX3RecompAndroid}
-REMOTE=${REMOTE:-mine}
+REMOTE=${REMOTE:-origin}
 
 say() { printf '\n== %s\n' "$*"; }
 
@@ -48,21 +48,31 @@ git rev-parse -q --verify "refs/tags/$TAG" >/dev/null && {
     echo "tag $TAG already exists" >&2
     exit 1
 }
+# The tag is pushed before the release is created, so a remote that is not
+# configured there strands a tag with no release behind it.
+git remote get-url "$REMOTE" >/dev/null 2>&1 || {
+    echo "remote '$REMOTE' is not configured in this repository" >&2
+    git remote >&2
+    exit 1
+}
 [ -d src/recomp/gen ] && [ -n "$(ls -A src/recomp/gen 2>/dev/null)" ] || {
     echo "src/recomp/gen is missing: run scripts/regen.sh first (it needs the disc rip)" >&2
     exit 1
 }
 # Bump the version in one place and the release notes can quote it.
 COMMIT=$(git rev-parse --short HEAD)
-# The toolkit the build compiles is the one the build cache points at: ../xboxrecomp
-# can be a different checkout, and then the stamp names code this APK does not carry.
+# The toolkit the build compiles is the one the build cache points at: the
+# submodule can be checked out elsewhere, and then the stamp names code this
+# APK does not carry.
 TOOLKIT_DIR=${TOOLKIT_DIR:-$(sed -n 's/^XBOXRECOMP_DIR:[A-Z]*=//p' build-android/CMakeCache.txt 2>/dev/null | head -1)}
-TOOLKIT_DIR=${TOOLKIT_DIR:-$ROOT/../xboxrecomp}
+TOOLKIT_DIR=${TOOLKIT_DIR:-$ROOT/third_party/xboxrecomp}
 TOOLKIT_COMMIT=$( (cd "$TOOLKIT_DIR" && git rev-parse --short HEAD) 2>/dev/null || echo unknown )
 # A commit count dips whenever history is squashed or a build is tried on a
 # branch ahead of main, and Android refuses an update whose code is lower than
-# what the device runs. The date only moves forward.
-VERSION_CODE=${VERSION_CODE:-$(date +%y%m%d)}
+# what the device runs. The date only moves forward. x100 leaves a band under
+# each day's code for test builds (00 the release, 01.. the tests), so a test
+# never sits above the release that follows it. docs/RELEASING.md.
+VERSION_CODE=${VERSION_CODE:-$(date +%y%m%d)00}
 
 # The changelog reads from the previous release: this repo since its tag, the
 # toolkit since the commit that release was built with. The tag annotation

@@ -128,11 +128,52 @@ void vkr_scene_run(VkrContext *c);
 
 /* RECOMP_WIDESCREEN target: 1 = show the 4:3 picture pillarboxed (menus). */
 void vkr_set_pillarbox(VkrContext *c, int on);
+/* The presenter showed a frame: the stall watch's sign of life. */
+void vkr_frame_published(void);
 /* Target shape, width / height (> 4:3 = widescreen); applies at the next
  * vkr_set_target. */
 void vkr_set_aspect(VkrContext *c, float aspect);
+/* Settings changed while running (render thread, between frames). Those
+ * returning int answer 1 when the target must be rebuilt (vkr_set_target). */
+int  vkr_live_height(VkrContext *c, uint32_t height);
+/* The render height in effect: 480 x the internal scale RECOMP_RES (and the
+ * GPU-tier cap for RECOMP_RES_AUTO=1) chose in vkr_create. */
+uint32_t vkr_render_height(VkrContext *c);
+int  vkr_live_msaa(VkrContext *c, int samples);
+void vkr_live_aniso(VkrContext *c, float aniso);
+int  vkr_live_mblur(VkrContext *c, float strength);
+int  vkr_live_crt(VkrContext *c, int on);
 uint32_t vkr_width(const VkrContext *c);
 uint32_t vkr_height(const VkrContext *c);
+
+/* ---- window present (Vulkan swapchain, Android) ------------------------- */
+/* One 2D overlay vertex: swapchain pixels (top-left origin), uv, straight
+ * alpha colour. */
+typedef struct { float x, y, u, v, r, g, b, a; } VkrOvlVert;
+
+/* Present frames straight to a window (ANativeWindow*): makes the surface and
+ * the swapchain now and returns 1 when frames will be shown there. The
+ * renderer then skips the full-frame readback (the guest-size copy stays).
+ * vkr_present_window updates/detaches it from the render thread (resume,
+ * rotation, background). */
+int  vkr_present_attach(VkrContext *c, void *window, uint32_t w, uint32_t h);
+void vkr_present_window(VkrContext *c, void *window, uint32_t w, uint32_t h);
+void vkr_present_reset(VkrContext *c);
+int  vkr_present_active(VkrContext *c);
+/* The frame's pixel size (the scaled target), for overlays drawn in frame pixels. */
+void vkr_present_target_size(VkrContext *c, uint32_t *w, uint32_t *h);
+/* The title's gamma ramp as 256 B8G8R8A8 texels (xbox_FramebufferGammaTexels). */
+void vkr_present_gamma(VkrContext *c, const uint32_t *texels256);
+/* Overlays for the next presented frame: textured triangles (uv over the
+ * overlay texture), solid triangles, and the port's CPU-drawn UI image
+ * (0xAARRGGBB straight alpha, frame pixels), or NULL when there is none.
+ * Any thread; consumed at the next flip. */
+void vkr_present_overlays(VkrContext *c, const VkrOvlVert *tex, int ntex,
+                          const VkrOvlVert *sol, int nsol,
+                          const uint32_t *rgba, int w, int h);
+/* The texture the textured overlay triangles sample (the touch pad's disc):
+ * RGBA8 byte order, straight alpha. */
+void vkr_present_overlay_tex(VkrContext *c, const uint32_t *rgba, int w, int h);
 
 /* Submit, wait, and copy the colour target to out (w*h*4 bytes, B8G8R8A8,
  * i.e. the Xbox's little-endian A8R8G8B8). */
@@ -149,5 +190,21 @@ void vkr_frame_release(VkrContext *c, int slot);
 /* With RECOMP_RES above the guest's: the full-resolution image of the frame
  * (after vkr_frame_pixels), else NULL. */
 const uint8_t *vkr_frame_pixels_full(VkrContext *c, int slot, uint32_t *w, uint32_t *h);
+/* Frames shared with the window's D3D11 presenter (Windows): whether the
+ * presenter's textures are wanted (again) for the full image's size w x h,
+ * on the device with this LUID; their import; the texture a frame went to. */
+int vkr_shared_wanted(VkrContext *c, uint32_t *w, uint32_t *h, uint8_t luid[8]);
+int vkr_shared_import(VkrContext *c, void *const handles[20], int n, uint32_t w, uint32_t h,
+                      const uint8_t luid[8]);
+int vkr_frame_shared(VkrContext *c, int slot, uint32_t *w, uint32_t *h);
+/* The frame's extra images for frame rates above 60 (RECOMP_FPS): k < 0 =
+ * how many, else the k-th's shared texture (-1 none). */
+int vkr_frame_shared_extra(VkrContext *c, int slot, int k);
+int vkr_shared_active(const VkrContext *c);
+void vkr_shared_claim_fn(VkrContext *c, int (*claim)(int));
+void vkr_hf_extra(VkrContext *c, int extra, int replay);
+void vkr_hf_blend(VkrContext *c, const float *prev_in, const float (*prev_const)[4], float t);
+void vkr_want_full(VkrContext *c, int on);
+void *vkr_frame_ahb(VkrContext *c, int slot, uint32_t *w, uint32_t *h);
 
 #endif

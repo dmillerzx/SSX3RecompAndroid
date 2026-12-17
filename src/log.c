@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
@@ -76,6 +77,12 @@ static int trace_asked(void)
             return 1;
     }
     return 0;
+}
+
+/* The settings menu: a new threshold from now on. */
+void log_set_level(int level)
+{
+    s_level = level;
 }
 
 int log_level(void)
@@ -190,11 +197,16 @@ static volatile int s_pump_waiting, s_pump_reads;
 #endif
 
 static const struct { const char *tag; int level; } k_tags[] = {
+    /* only with RECOMP_FRAME_STATS (opt-in): kept at a player's level */
+    {"[FRAMES]", LOG_INFO}, {"[GLASS]", LOG_INFO}, {"[HOLDSTACK]", LOG_INFO}, {"[PRESENT-SLOW]", LOG_INFO},
     /* C9: the always-on diagnostics; opt-in traces stay DEBUG (the default
      * for any [TAG] line) */
     {"[NV2A-WARN]", LOG_WARN}, {"[APU-WARN]", LOG_WARN}, {"[ABI]", LOG_WARN},
     {"[ALLOC] FAILED", LOG_ERROR}, {"[CONTIG] arena exhausted", LOG_ERROR},
     {"[IRQLBUG]", LOG_WARN}, {"[GPU] REFUSING", LOG_WARN},
+    {"[GPU] gpu.cfg", LOG_INFO},
+    {"[VKR] software rasteriser kept", LOG_WARN},
+    {"[VKR] no pipeline in", LOG_WARN},
     {"[BOOT] hardware TSO unavailable", LOG_WARN}, {"[BOOT] flat dispatch unavailable", LOG_WARN},
     {"[BOOT] widescreen", LOG_INFO}, {"[BOOT]", LOG_DEBUG},
     {"[VIDEO] File not found", LOG_ERROR}, {"[VIDEO] could not open", LOG_ERROR},
@@ -204,6 +216,11 @@ static const struct { const char *tag; int level; } k_tags[] = {
     {"[RECORD]", LOG_INFO}, {"[DEBUGMENU]", LOG_INFO},
     {"[CRASH]", LOG_CRITICAL}, {"[EXIT]", LOG_INFO}, {"[FBWIN] window closed", LOG_INFO},
     {"[FBWIN] fullscreen", LOG_INFO}, {"[FBWIN] focus", LOG_INFO},
+    {"[FBWIN] present", LOG_INFO}, {"[FBWIN] framebuffer window open", LOG_INFO},
+    {"[FBWIN] overlays", LOG_INFO},
+    {"[VKR] present", LOG_INFO}, {"[VKR] passes/frame", LOG_INFO},
+    {"[VKR] GPU profiler", LOG_INFO}, {"[GPUPROF]", LOG_INFO},
+    {"[VKR] preload", LOG_INFO}, {"[VKR] pipeline key list", LOG_INFO},
     {"[VKR] internal resolution", LOG_INFO},
     {"[XA2] XAudio2 initialized", LOG_INFO}, {"[XA2] output device", LOG_INFO},
     {"[XA2] audio output:", LOG_WARN}, {"[XA2] SDL audio initialized", LOG_INFO},
@@ -211,18 +228,36 @@ static const struct { const char *tag; int level; } k_tags[] = {
     {"[XA2]", LOG_ERROR},               /* the rest: failures */
     {"[APU] XAudio2 unavailable", LOG_WARN}, {"[APU] waveOut audio output initialized", LOG_INFO},
     {"[APU] waveOutOpen failed", LOG_ERROR},
-    {"[VKR] device:", LOG_INFO}, {"[VKR] MSAA", LOG_INFO}, {"[VKR] window", LOG_INFO},
+    {"[VKR] device:", LOG_INFO}, {"[VKDRV]", LOG_INFO}, {"[VKR] profile:", LOG_INFO},
+    {"[VKR] MSAA", LOG_INFO}, {"[VKR] window", LOG_INFO},
     {"[ICALL] Failed", LOG_ERROR}, {"[VKR] upload buffer full", LOG_ERROR},
     {"[VKR] pipeline creation failed", LOG_ERROR}, {"[VKR] init failed", LOG_CRITICAL},
+    /* A driver that refuses one pipeline and accepts the next is the case worth
+     * reading about, so both outcomes reach an INFO log. */
+    {"[VKR] pipeline: ", LOG_INFO}, {"[VKR] pipeline needed", LOG_WARN},
+    {"[VKR] pipeline skipped", LOG_WARN},
     {"[VKR] shader module failed", LOG_ERROR}, {"[VKR] CRT shader module failed", LOG_ERROR},
     {"[VKR] scene shader modules failed", LOG_ERROR}, {"[VKR] no host-visible memory", LOG_ERROR},
     {"[VKR] pipeline cache full", LOG_WARN}, {"[VKR] this GPU cannot sample BC7", LOG_WARN},
+    {"[VKR] pipeline cache ", LOG_INFO},
+    {"[VKR] path:", LOG_INFO},
+    {"[VKR] upload flush:", LOG_WARN}, {"[VKR] frame readback:", LOG_WARN},
+    {"[TUNE]", LOG_INFO},
+    {"[ANDROID] chdir", LOG_ERROR}, {"[ANDROID] SDL video init failed", LOG_ERROR},
+    {"[ANDROID] cannot start the game thread", LOG_ERROR}, {"[ANDROID]", LOG_INFO},
+    {"[SETTINGS] cannot write", LOG_WARN}, {"[SETTINGS]", LOG_INFO},
+    {"[UNIMPL]", LOG_WARN},
+    {"[CAM] modern race camera on", LOG_INFO},
+    {"[FPS30]", LOG_INFO},
+    {"[THREADS] frames submitted", LOG_DEBUG}, {"[THREADS] frame-stall watchdog armed", LOG_DEBUG},
+    {"[THREADS] no frames", LOG_WARN}, {"[THREADS] guest alive", LOG_WARN},
+    {"[THREADS]", LOG_INFO}, {"[THREAD ", LOG_INFO}, {"[TASK ", LOG_INFO},
     {"[VKR] no depth-stencil format", LOG_WARN}, {"[VKR] CRT needs", LOG_WARN},
     {"[HDTEX] cannot open", LOG_WARN}, {"[HDTEX] no HD texture pack", LOG_INFO},
     {"[HDTEX] dumping", LOG_INFO},
-    {"[GATHER]", LOG_WARN}, {"[BLOCK-STUCK]", LOG_WARN}, {"[DRAWDIST]", LOG_DEBUG}, {"[BLOCK-RESCUE]", LOG_DEBUG},  /* a lost GPU wake recovered: routine */
+    {"[GATHER]", LOG_WARN}, {"[BLOCK-STUCK]", LOG_WARN}, {"[HALT]", LOG_WARN}, {"[DRAWDIST]", LOG_DEBUG}, {"[BLOCK-RESCUE]", LOG_DEBUG},  /* a lost GPU wake recovered: routine */
     {"[STATE]", LOG_DEBUG},
-    {"[KERNEL]", LOG_TRACE}, {"[CS]", LOG_TRACE}, {"[PATH]", LOG_TRACE}, {"[FILE]", LOG_TRACE},
+    {"[KERNEL]", LOG_TRACE}, {"[CS]", LOG_TRACE}, {"[PATH]", LOG_TRACE}, {"[FILE]", LOG_WARN},
     {"[HEAP]", LOG_TRACE}, {"[BRIDGE]", LOG_TRACE}, {"[OHCI", LOG_TRACE}, {"[USB", LOG_TRACE},
     {"[DPC]", LOG_TRACE}, {"[D3D] frame size", LOG_TRACE},
 };
@@ -234,12 +269,57 @@ static int s_prev_level = LOG_DEBUG;
 static char s_partial[65536];        /* a line not yet ended (pump thread) */
 static size_t s_have;
 
+/* The log file, on a descriptor above 2: Bionic gives the app no usable fds 0-2
+ * at startup, so this open can land on one of them, and the first dup2 over
+ * fd 2 (SDL taking stderr for its own log) takes the file with it. */
+#if defined(__ANDROID__)
+static FILE *open_log(void)
+{
+    const char *path = getenv("RECOMP_STDERR_LOG");
+    FILE *f;
+
+    if (!path || !*path)
+        return NULL;
+    f = fopen(path, "a");
+    if (f && fileno(f) <= 2) {
+        int hi = fcntl(fileno(f), F_DUPFD, 3);
+        if (hi >= 0) {
+            fclose(f);
+            f = fdopen(hi, "a");
+        }
+    }
+    return f;
+}
+#endif
+
 static void out(const char *p, size_t n)
 {
 #if defined(__ANDROID__)
     /* Bionic gives an app no usable fd 2, so the pump's sink is the log: this is
      * what makes log_msg and every fprintf(stderr, ...) in the port and in the
-     * toolkit visible on device. */
+     * toolkit visible on device. The same lines go to RECOMP_STDERR_LOG, which
+     * sdl_main truncates at startup, so a run that is killed leaves a file. */
+    static FILE *file;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        file = open_log();
+    }
+    if (file && fwrite(p, 1, n, file) != n) {
+        /* The descriptor can be closed under the FILE* -- something dup2'd over
+         * the number it landed on. Say so once, then reopen, so the rest of the
+         * run still reaches the file. */
+        static int said;
+        if (!said++) {
+            int e = errno;
+            __android_log_print(ANDROID_LOG_WARN, "SSX3",
+                                "[LOG] log file write failed: errno %d", e);
+        }
+        fclose(file);
+        file = open_log();
+    }
+    if (file)
+        fflush(file);
     while (n) {
         const char *eol = memchr(p, '\n', n);
         size_t len = eol ? (size_t)(eol - p) : n;
@@ -252,7 +332,33 @@ static void out(const char *p, size_t n)
     }
 #elif defined(_WIN32)
     DWORD w;
-    WriteFile(s_pump_out, p, (DWORD)n, &w, NULL);
+    {
+        /* RECOMP_LOG_WRITE_STATS=1: the slowest file write, said every 5 s
+         * (a stalled write fills the pipe and every thread that logs waits) */
+        static int stats = -1;
+        static LARGE_INTEGER f, last_say;
+        static double worst;
+        LARGE_INTEGER a, b;
+        if (stats < 0) {
+            stats = getenv("RECOMP_LOG_WRITE_STATS") != NULL;
+            QueryPerformanceFrequency(&f);
+        }
+        if (stats) QueryPerformanceCounter(&a);
+        WriteFile(s_pump_out, p, (DWORD)n, &w, NULL);
+        if (stats) {
+            double ms;
+            QueryPerformanceCounter(&b);
+            ms = (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart;
+            if (ms > worst) worst = ms;
+            if ((double)(b.QuadPart - last_say.QuadPart) / (double)f.QuadPart >= 5.0) {
+                char line[96];
+                int k = snprintf(line, sizeof line, "[LOGPUMP] slowest log file write in 5 s: %.1f ms\r\n", worst);
+                last_say = b;
+                worst = 0;
+                WriteFile(s_pump_out, line, (DWORD)k, &w, NULL);
+            }
+        }
+    }
 #else
     while (n) {
         ssize_t w = write(s_pump_out, p, n);
@@ -270,27 +376,71 @@ static void out(const char *p, size_t n)
 #define EOL "\n"
 #endif
 
+/* The flight-recorder ring is written by the pump thread and flushed by
+ * whichever thread logs an ERROR, with nothing between them. The flush freed
+ * every slot and reset the head while the pump was storing the next line, so a
+ * slot was freed twice and scudo aborted the run with "invalid chunk state
+ * when deallocating". */
+static volatile int s_ring_lock;
+
+static void ring_acquire(void)
+{
+#ifdef _WIN32
+    while (InterlockedExchange((volatile LONG *)&s_ring_lock, 1))
+        ;
+#else
+    while (__atomic_exchange_n(&s_ring_lock, 1, __ATOMIC_ACQUIRE))
+        ;
+#endif
+}
+
+static void ring_release(void)
+{
+#ifdef _WIN32
+    InterlockedExchange((volatile LONG *)&s_ring_lock, 0);
+#else
+    __atomic_store_n(&s_ring_lock, 0, __ATOMIC_RELEASE);
+#endif
+}
+
 static void ring_flush(void)
 {
     static const char hd[] = "----- flight recorder: the lines below the log level before this -----" EOL;
     static const char tl[] = "----- end of the flight recorder -----" EOL;
-    int i;
-    if (!s_ring_n)
+    char *taken[LOG_RING];
+    int n, head, i;
+
+    ring_acquire();
+    n = s_ring_n;
+    head = s_ring_head;
+    for (i = 0; i < LOG_RING; i++) {
+        taken[i] = s_ring[i];
+        s_ring[i] = NULL;
+    }
+    s_ring_head = s_ring_n = 0;
+    ring_release();
+    if (!n) {
+        for (i = 0; i < LOG_RING; i++)
+            free(taken[i]);
         return;
+    }
     out(hd, sizeof hd - 1);
-    for (i = 0; i < s_ring_n; i++) {
-        char *l = s_ring[(s_ring_head + LOG_RING - s_ring_n + i) % LOG_RING];
+    for (i = 0; i < n; i++) {
+        char *l = taken[(head + LOG_RING - n + i) % LOG_RING];
+
+        if (!l)
+            continue;
         out(l, strlen(l));
         out(EOL, sizeof EOL - 1);
     }
     out(tl, sizeof tl - 1);
-    for (i = 0; i < LOG_RING; i++) { free(s_ring[i]); s_ring[i] = NULL; }
-    s_ring_head = s_ring_n = 0;
+    for (i = 0; i < LOG_RING; i++)
+        free(taken[i]);
 }
 
 static int grade(const char *l, size_t n, int *stamped)
 {
-    size_t i = 0, k;
+    size_t i = 0, k, k_i;
     int lv;
     *stamped = n > 20 && l[2] == ':' && l[5] == ':' && l[8] == '.' && l[12] == ' ' && l[13] == '+';
     if (*stamped) {
@@ -306,6 +456,17 @@ static int grade(const char *l, size_t n, int *stamped)
         return LOG_INFO;
     }
     while (i < n && (l[i] == ' ' || l[i] == '\t')) i++;
+    /* the toolkit's xbox_log: "[HH:MM:SS.mmm] LEVEL [SUBSYS] msg" */
+    if (n > 21 && l[0] == '[' && l[3] == ':' && l[6] == ':' && l[9] == '.' &&
+        l[13] == ']' && l[14] == ' ' && l[20] == ' ' && l[21] == '[') {
+        static const struct { const char *name; int level; } k[] = {
+            {"ERROR", LOG_ERROR}, {"WARN ", LOG_WARN}, {"INFO ", LOG_INFO},
+            {"DEBUG", LOG_DEBUG}, {"TRACE", LOG_TRACE},
+        };
+        for (k_i = 0; k_i < sizeof k / sizeof k[0]; k_i++)
+            if (!memcmp(l + 15, k[k_i].name, 5))
+                return k[k_i].level;
+    }
     for (k = 0; k < sizeof k_tags / sizeof k_tags[0]; k++) {
         size_t tl = strlen(k_tags[k].tag);
         if (n - i >= tl && !memcmp(l + i, k_tags[k].tag, tl))
@@ -412,10 +573,12 @@ static void pump_line(const char *l, size_t n)
         memcpy(copy, stamp, sl);
         memcpy(copy + sl, l, n);
         copy[sl + n] = 0;
+        ring_acquire();
         free(s_ring[s_ring_head]);
         s_ring[s_ring_head] = copy;
         s_ring_head = (s_ring_head + 1) % LOG_RING;
         if (s_ring_n < LOG_RING) s_ring_n++;
+        ring_release();
         return;
     }
     /* the same message again (the timestamp aside): counted ("upload buffer
@@ -448,7 +611,20 @@ static void pump_line(const char *l, size_t n)
     /* an error, or the player's mark (mark.c): the detail before it */
     if (lv >= LOG_ERROR || (stamped && n > 50 && memmem_s(l + 20, 30, "[MARK]")))
         ring_flush();
-    if (sl) out(stamp, sl);
+    if (sl) {
+        /* one write per line: Android's out() turns every write into logcat
+         * entries, so a separate stamp write became a line of its own */
+        char *whole = (char *)malloc(sl + n + sizeof EOL);
+        if (whole) {
+            memcpy(whole, stamp, sl);
+            memcpy(whole + sl, l, n);
+            memcpy(whole + sl + n, EOL, sizeof EOL - 1);
+            out(whole, sl + n + sizeof EOL - 1);
+            free(whole);
+            return;
+        }
+        out(stamp, sl);
+    }
     out(l, n);
     out(EOL, sizeof EOL - 1);
 }
@@ -506,6 +682,12 @@ static void *pump_thread(void *unused)
  * when nothing more is written. */
 void log_drain(void)
 {
+#ifdef __ANDROID__
+    /* The pipe belongs to src/android/sdl_main.c, whose reader grades every
+     * line through ssx3_log_pump_line(): give it time to empty the pipe. */
+    fflush(stderr);
+    usleep(200000);
+#else
     int i;
     int last = -1;
 #ifdef _WIN32
@@ -532,10 +714,18 @@ void log_drain(void)
         usleep(20000);
 #endif
     }
+#endif
 }
 
 int log_pump_start(void)
 {
+#ifdef __ANDROID__
+    /* sdl_main.c owns fd 2 on Android and its reader grades every line
+     * through ssx3_log_pump_line(); a second pipe here would steal fd 2
+     * until log_keep() swaps sdl_main's back, leaving this pump orphaned. */
+    s_pump = 1;
+    return 1;
+#else
     const char *e = getenv("RECOMP_LOG_ASYNC");
     if (e && e[0] == '0')
         return 0;
@@ -614,4 +804,16 @@ int log_pump_start(void)
 #endif
     s_pump = 1;
     return 1;
+#endif
 }
+
+#if defined(__ANDROID__)
+/* One graded path on Android: sdl_main.c's pipe reader hands every raw fd-2
+ * line here, so the pump's grading, RECOMP_LOG_LEVEL filter, flight recorder
+ * and repeat count apply to the whole session, and out() stays the one writer
+ * of RECOMP_STDERR_LOG. */
+void ssx3_log_pump_line(const char *line)
+{
+    pump_line(line, strlen(line));
+}
+#endif

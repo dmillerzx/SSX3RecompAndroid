@@ -8,6 +8,7 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.ParcelFileDescriptor;
@@ -50,12 +51,19 @@ public class LauncherActivity extends Activity {
     private static final int ORANGE = 0xFFFF7A12;
     private static final int ORANGE_DEEP = 0xFFE94A00;
 
+    /* The launcher's backdrop: a CC0 photograph at 3200x1800, so a 1440p
+     * tablet gets it 1:1. Provenance in NOTICE.md. */
+    private static final int BACKDROP = R.drawable.launcher_bg;
+
     private Home home;
+    private android.graphics.Bitmap backdropArt;
 
     private boolean installed;      // game data on the device
     private boolean busy;           // extracting: the tiles are inert
     private String statusText = "";
     private String detailText = "";
+    /* The bar is showing a failure: refresh() must not wipe it. */
+    private boolean statusIsError;
     private int progress = -1;      // 0..1000 while extracting, else -1
 
     private String updateText = "checking…";
@@ -79,11 +87,17 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        backdropArt = loadBackdrop();
         setContentView(home = new Home());
         home.setOnApplyWindowInsetsListener((v, insets) -> {
-            android.graphics.Insets i = insets.getInsets(
-                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            home.setInsets(i.left, i.top, i.right, i.bottom);
+            /* getInsets(int) and WindowInsets.Type are API 30; below that the
+             * listener only exists to keep the tiles out of the cutout, and the
+             * page already carries its own margins. */
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                android.graphics.Insets i = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                home.setInsets(i.left, i.top, i.right, i.bottom);
+            }
             return insets;
         });
         hideSystemBars();
@@ -95,16 +109,21 @@ public class LauncherActivity extends Activity {
          *       -e import_path /sdcard/Download/game.iso
          * Same code path as a picked descriptor; the only difference is who
          * opened the file. */
-        String straight = getIntent().getStringExtra("import_path");
-        if (straight != null)
-            importPath(new File(straight));
-        /* The same for a content:// document, which is what the picker hands
-         * back -- lets the descriptor path be tested without driving the
-         * picker UI:
-         *   adb shell am start ... -e import_uri content://... */
-        String uriString = getIntent().getStringExtra("import_uri");
-        if (uriString != null)
-            importUri(Uri.parse(uriString));
+        /* Only on a fresh start: a recreated activity re-delivers the same
+         * intent, and re-running an import nobody asked for is worse than
+         * ignoring it. */
+        if (saved == null) {
+            String straight = getIntent().getStringExtra("import_path");
+            if (straight != null)
+                importPath(new File(straight));
+            /* The same for a content:// document, which is what the picker hands
+             * back -- lets the descriptor path be tested without driving the
+             * picker UI:
+             *   adb shell am start ... -e import_uri content://... */
+            String uriString = getIntent().getStringExtra("import_uri");
+            if (uriString != null)
+                importUri(Uri.parse(uriString));
+        }
         checkForUpdate();
     }
 
@@ -182,6 +201,7 @@ public class LauncherActivity extends Activity {
     private void startExtract(final long fd) {
         busy = true;
         progress = 0;
+        statusIsError = false;
         setStatus("Importing the disc");
         setDetail("Reading the image in place. This needs about 2.5 GB on the device.");
 
@@ -196,6 +216,7 @@ public class LauncherActivity extends Activity {
                 if (rc == 0) {
                     refresh();
                 } else {
+                    statusIsError = true;
                     setStatus("Import failed");
                     setDetail(nativeError());
                     refresh();
@@ -339,12 +360,11 @@ public class LauncherActivity extends Activity {
         File data = new File(gameDir, "data");
         installed = xbe.isFile() && data.isDirectory();
         sizeText = installed ? sizeOf(gameDir) : "0 MB";
-        if (installed) {
-            setStatus("Game data ready");
-            setDetail("Installed in " + gameDir + " · " + sizeText + " on device.");
-        } else {
-            setStatus("No game data yet");
-            setDetail("Select your own SSX 3 PAL disc image (.iso). The game needs about 2.5 GB.");
+        /* The tiles say what is installed; the bar carries work in progress and
+         * what went wrong -- so a failure set just before this call survives it. */
+        if (!statusIsError) {
+            setStatus(null);
+            setDetail(null);
         }
         if (home != null) home.invalidate();
     }
@@ -370,6 +390,51 @@ public class LauncherActivity extends Activity {
     }
 
     private void chooseImage() {
+        Uri last = lastImage();
+        if (last != null) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Import from the last image?")
+                    .setMessage("The disc image picked before is still reachable. Its files are read again from the same place.")
+                    .setPositiveButton("That image", (d, w) -> importUri(last))
+                    .setNegativeButton("Choose another", (d, w) -> pickImage())
+                    .setNeutralButton("Cancel", null)
+                    .show();
+            return;
+        }
+        pickImage();
+    }
+
+    /* The grant outlives the picker, so a re-import after a cleared data folder,
+     * a failed extract or a reboot does not need the file manager again. Not
+     * every provider grants persistence; without it the picker is used. */
+    private void rememberImage(Uri uri) {
+        try {
+            getContentResolver().takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (Exception ignored) {
+        }
+        getPreferences(MODE_PRIVATE).edit().putString("image_uri", uri.toString()).apply();
+    }
+
+    /** The remembered image, if its grant still opens; otherwise null. */
+    private Uri lastImage() {
+        String s = getPreferences(MODE_PRIVATE).getString("image_uri", null);
+        if (s == null)
+            return null;
+        Uri u = Uri.parse(s);
+        try {
+            ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(u, "r");
+            if (pfd == null)
+                throw new IllegalStateException("no descriptor");
+            pfd.close();
+            return u;
+        } catch (Exception e) {
+            getPreferences(MODE_PRIVATE).edit().remove("image_uri").apply();
+            return null;
+        }
+    }
+
+    private void pickImage() {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         /* Everything, deliberately: disc images are reported as
@@ -395,50 +460,152 @@ public class LauncherActivity extends Activity {
         super.onActivityResult(request, result, data);
         Uri uri = (request == PICK_IMAGE && result == RESULT_OK && data != null)
                 ? data.getData() : null;
-        if (uri != null)
+        if (uri != null) {
+            rememberImage(uri);
             importUri(uri);
+        }
     }
 
     private void play() {
+        GpuDrivers.ensureBundled(this, GpuDrivers.TURNIP);
         writeSettings();
-        startActivity(new Intent(this, org.libsdl.app.SDLActivity.class));
+        startActivity(new Intent(this, GameActivity.class));
     }
 
     private void openOptions() {
         startActivity(new Intent(this, SettingsActivity.class));
     }
 
-    /** What this build is, where the data lives, and how to reach the releases. */
-    private void showLogs() {
-        String toolkit = BuildInfo.TOOLKIT.isEmpty() ? "" : " + toolkit " + BuildInfo.TOOLKIT;
-        String body = "Version " + BuildInfo.VERSION + "\n"
-                + "Build " + BuildInfo.COMMIT + toolkit + "\n"
-                + BuildInfo.DATE + "\n\n"
-                + "Game data: " + gameDir + "\n"
-                + (installed ? sizeText + " on device" : "not installed") + "\n\n"
-                + "Everything the game prints goes to logcat:\n"
-                + "adb logcat -s SSX3";
-        new AlertDialog.Builder(this)
-                .setTitle("This build")
-                .setMessage(body)
-                .setPositiveButton("Releases", (d, w) -> openUrl(REPO_URL + "/releases"))
-                .setNeutralButton("Check for updates", (d, w) -> checkForUpdate())
-                .setNegativeButton("Close", null)
-                .show();
+    /** The port's own directory: game data, settings, and every file a report needs. */
+    private File rootDir() {
+        return new File(getExternalFilesDir(null), "ssx3");
     }
 
-    /** First run: what the port needs and why. */
-    private void showRequirements() {
-        new AlertDialog.Builder(this)
-                .setTitle("You need your own disc")
-                .setMessage("SSX 3's data is not shipped with this app. Use your own PAL disc "
-                        + "image (.iso, .xiso, or a redump image).\n\n"
-                        + "It is checked against the PAL disc this port was built from before "
-                        + "anything is extracted, then unpacked into this app's own folder, "
-                        + "which takes about 2.5 GB.")
-                .setPositiveButton("Select image", (d, w) -> chooseImage())
-                .setNegativeButton("Close", null)
-                .show();
+    /** The report, in a dialog that can copy it, share it, or save it as a file. */
+    private void showLogs() {
+        new Thread(() -> {
+            final String report = LogReport.build(LauncherActivity.this, rootDir());
+            runOnUiThread(() -> showReportDialog(report));
+        }, "log-report").start();
+    }
+
+    private void showReportDialog(final String report) {
+        final float d = getResources().getDisplayMetrics().density;
+        final int pad = (int) (14 * d);
+        final android.app.Dialog dlg = new android.app.Dialog(this);
+
+        android.widget.LinearLayout col = new android.widget.LinearLayout(this);
+        col.setOrientation(android.widget.LinearLayout.VERTICAL);
+        col.setPadding(pad, pad, pad, pad);
+        col.setBackgroundColor(0xFF0A1218);
+
+        android.widget.TextView tv = new android.widget.TextView(this);
+        tv.setTypeface(android.graphics.Typeface.MONOSPACE);
+        tv.setTextSize(9.5f);
+        tv.setTextColor(0xFFCFE0EC);
+        tv.setTextIsSelectable(true);
+        tv.setText(report);
+
+        android.widget.ScrollView sc = new android.widget.ScrollView(this);
+        sc.addView(tv);
+        col.addView(sc, new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        android.widget.LinearLayout row = new android.widget.LinearLayout(this);
+        row.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        row.setPadding(0, pad, 0, 0);
+
+        String[] names = {"Copy", "Share", "Save file", "Close"};
+        Runnable[] acts = {
+                () -> copyLogs(report),
+                () -> shareReport(report),
+                () -> saveReport(report),
+                dlg::dismiss,
+        };
+        for (int i = 0; i < names.length; i++) {
+            final Runnable act = acts[i];
+            android.widget.Button btn = new android.widget.Button(this);
+            btn.setText(names[i]);
+            btn.setAllCaps(false);
+            btn.setTextSize(11f);
+            btn.setBackgroundColor(i == 3 ? 0xFF16232C : 0xFF2E86AB);
+            btn.setTextColor(0xFFFFFFFF);
+            btn.setOnClickListener(v -> act.run());
+            android.widget.LinearLayout.LayoutParams lp =
+                    new android.widget.LinearLayout.LayoutParams(0,
+                            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMargins((int) (3 * d), 0, (int) (3 * d), 0);
+            row.addView(btn, lp);
+        }
+        col.addView(row, new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        dlg.setContentView(col);
+        dlg.setTitle("Report");
+        dlg.show();
+        android.view.Window w = dlg.getWindow();
+        if (w != null) {
+            int sw = getResources().getDisplayMetrics().widthPixels;
+            int sh = getResources().getDisplayMetrics().heightPixels;
+            w.setLayout((int) (sw * 0.92f), (int) (sh * 0.86f));
+        }
+    }
+
+    /** Share hands the text to any app that takes text: the GitHub app, mail, a chat. */
+    private void shareReport(String report) {
+        Intent i = new Intent(Intent.ACTION_SEND);
+        i.setType("text/plain");
+        i.putExtra(Intent.EXTRA_SUBJECT,
+                "SSX 3 report " + BuildInfo.VERSION + " (" + BuildInfo.COMMIT + ")");
+        i.putExtra(Intent.EXTRA_TEXT, report + "\n" + whereToPost());
+        startActivity(Intent.createChooser(i, "Share report"));
+    }
+
+    /** Saves the same text under Download/ssx3, where a file manager, the
+     *  browser's upload button and adb all reach it. MediaStore asks no
+     *  permission; MANAGE_EXTERNAL_STORAGE is optional in this app. */
+    private void saveReport(String report) {
+        String name = "ssx3-report-" + BuildInfo.COMMIT + "-"
+                + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                        .format(new java.util.Date()) + ".txt";
+        android.content.ContentValues cv = new android.content.ContentValues();
+        cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+        cv.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+        cv.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/ssx3");
+
+        Uri out = getContentResolver().insert(
+                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+        if (out == null) {
+            android.widget.Toast.makeText(this, "Could not save the report",
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        try (java.io.OutputStream os = getContentResolver().openOutputStream(out)) {
+            if (os == null) throw new java.io.IOException("no stream");
+            os.write(report.getBytes("UTF-8"));
+            os.flush();
+            android.widget.Toast.makeText(this, "Saved Download/ssx3/" + name,
+                    android.widget.Toast.LENGTH_LONG).show();
+        } catch (Exception e) {
+            android.widget.Toast.makeText(this, "Could not save: " + e.getMessage(),
+                    android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private static String whereToPost() {
+        return "Something wrong with this build?\n" + REPO_URL + "/issues\n";
+    }
+
+    /** The whole report goes to the clipboard, with the place to post it. */
+    private void copyLogs(String report) {
+        android.content.ClipboardManager cm =
+                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm == null) return;
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("SSX3 log",
+                report + "\n" + whereToPost()));
+        android.widget.Toast.makeText(this, "Copied — paste it into the report",
+                android.widget.Toast.LENGTH_SHORT).show();
     }
 
     /* ------------------------------------------------------------------ */
@@ -502,8 +669,8 @@ public class LauncherActivity extends Activity {
             zones.clear();
             actions.clear();
 
-            /* The icefield runs under the cutout; the tiles do not. */
-            Art.plate(c, fw, fh, d);
+            /* The backdrop runs under the cutout; the tiles do not. */
+            Art.plate(c, fw, fh, d, backdropArt);
             c.save();
             c.translate(insetL, insetT);
             header(c);
@@ -520,7 +687,8 @@ public class LauncherActivity extends Activity {
             Ui.text(c, " 3", dp(26) + w0, dp(48), sp(34), ORANGE, Ui.COND, -0.09f);
             Ui.tracked(c, "RECOMPILED FOR ANDROID", dp(28), dp(63), sp(7.5f), 0xCCC7DCEA,
                     Ui.MED, dp(1.7f));
-            Ui.tracked(c, "XBOX · PAL · ARM64", dp(28), dp(74), sp(7), 0x8FA8BAC9, Ui.MED, dp(1.2f));
+            Ui.tracked(c, REPO_URL.substring("https://".length()), dp(28), dp(74), sp(7),
+                    0x8FA8BAC9, Ui.MED, dp(0.5f));
 
             String label = shortBuild() + "  ·  " + updateText;
             float tw = Ui.trackedWidth(label, sp(8), Ui.MED, dp(0.6f));
@@ -550,12 +718,6 @@ public class LauncherActivity extends Activity {
             Ui.tracked(c, left.toUpperCase(), m, barT - dp(34), sp(8.5f),
                     installed ? 0xE6FFFFFF : 0xFFFFC466, Ui.MED, dp(1.5f));
 
-            String right = installed
-                    ? "PAL · " + sizeText + " ON DEVICE"
-                    : "YOUR OWN PAL DISC IMAGE IS REQUIRED";
-            float rw = Ui.trackedWidth(right, sp(8), Ui.MED, dp(1.2f));
-            Ui.tracked(c, right, w - m - rw, barT - dp(34), sp(8), 0xA6FFFFFF, Ui.MED, dp(1.2f));
-
             if (detailText != null && detailText.length() > 0) {
                 String line = Ui.fit(detailText.replace('\n', ' '), w - 2 * m,
                         sp(7.5f), Ui.REG, 0);
@@ -575,25 +737,21 @@ public class LauncherActivity extends Activity {
             float barB = h - dp(22);
             float barT = barB - barH;
             float gap = dp(12);
-            float total = w - 2 * m - 3 * gap;
-            float w1 = total * 0.40f, w2 = total * 0.23f, w3 = total * 0.19f, w4 = total * 0.18f;
+            float total = w - 2 * m - 2 * gap;
+            float w1 = total * 0.44f, w2 = total * 0.28f, w3 = total * 0.28f;
 
             float x = m;
             if (installed) {
                 playTile(c, x, barT, w1, barH);
             } else {
                 accentTile(c, x, barT, w1, barH, busy ? "IMPORTING" : "IMPORT",
-                        busy ? "reading the disc" : "select your PAL disc",
+                        busy ? "reading the disc" : "your own PAL Xbox disc · 2.5 GB free",
                         busy ? null : LauncherActivity.this::chooseImage);
             }
             x += w1 + gap;
-            tile(c, x, barT, w2, barH, installed ? "IMPORT ISO" : "WHAT YOU NEED",
-                    installed ? "replace the game image" : "what the port needs",
-                    installed ? LauncherActivity.this::chooseImage : LauncherActivity.this::showRequirements);
+            tile(c, x, barT, w2, barH, "OPTIONS", null, LauncherActivity.this::openOptions);
             x += w2 + gap;
-            tile(c, x, barT, w3, barH, "OPTIONS", "display · graphics", LauncherActivity.this::openOptions);
-            x += w3 + gap;
-            tile(c, x, barT, w4, barH, "LOGS", "this build", LauncherActivity.this::showLogs);
+            tile(c, x, barT, w3, barH, "LOGS", null, LauncherActivity.this::showLogs);
         }
 
         private void playTile(Canvas c, float l, float t, float bw, float bh) {
@@ -643,10 +801,13 @@ public class LauncherActivity extends Activity {
             boolean on = !busy;
             Ui.rr(c, l, t, l + bw, t + bh, dp(10), on ? 0xB3070D13 : 0x8C070D13);
             Ui.rrLine(c, l, t, l + bw, t + bh, dp(10), on ? 0x2EFFFFFF : 0x1AFFFFFF, dp(0.8f));
-            Ui.text(c, title, l + dp(14), t + dp(36), sp(13),
+            /* A tile with nothing to add centres its label instead of leaving a
+             * hole where the second line would be. */
+            Ui.text(c, title, l + dp(14), sub == null ? t + bh / 2f + sp(4.5f) : t + dp(36), sp(13),
                     on ? 0xFFFFFFFF : 0x99FFFFFF, Ui.COND, -0.04f);
-            Ui.text(c, sub, l + dp(14), t + dp(51), sp(9),
-                    on ? 0xFFB9CBD9 : 0x77B9CBD9, Ui.REG, 0);
+            if (sub != null)
+                Ui.text(c, sub, l + dp(14), t + dp(51), sp(9),
+                        on ? 0xFFB9CBD9 : 0x77B9CBD9, Ui.REG, 0);
             Ui.rr(c, l + dp(14), t + bh - dp(20), l + dp(32), t + bh - dp(18), dp(1),
                     on ? 0x66FF7A12 : 0x33FF7A12);
             if (action != null && on) hot(l, t, l + bw, t + bh, action);
@@ -671,6 +832,26 @@ public class LauncherActivity extends Activity {
             }
             return super.onTouchEvent(e);
         }
+    }
+
+    /**
+     * The backdrop bitmap. The master is 3200x1800, so a 1440p tablet gets it
+     * 1:1; inSampleSize quarters that for a 720p phone instead of holding 23 MB
+     * of pixels the screen cannot show. It stays a power of two, never dropping
+     * below the screen's own size.
+     */
+    private android.graphics.Bitmap loadBackdrop() {
+        android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        int sw = Math.max(dm.widthPixels, dm.heightPixels);
+        int sh = Math.min(dm.widthPixels, dm.heightPixels);
+        o.inJustDecodeBounds = true;
+        android.graphics.BitmapFactory.decodeResource(getResources(), BACKDROP, o);
+        o.inSampleSize = 1;
+        while (o.outWidth / (o.inSampleSize * 2) >= sw && o.outHeight / (o.inSampleSize * 2) >= sh)
+            o.inSampleSize *= 2;
+        o.inJustDecodeBounds = false;
+        return android.graphics.BitmapFactory.decodeResource(getResources(), BACKDROP, o);
     }
 
     /** Version alone on a release; a dev build has no tag to look up. */

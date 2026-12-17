@@ -5,12 +5,17 @@
  * so the software rasteriser still handles them in guest memory. */
 #include "vkr_thread.h"
 #include "settings.h"
+#include "dynamic_res.h"
+#include "../android/thread_tune.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
@@ -18,10 +23,11 @@
 #define F_OK 0
 #else
 #include <unistd.h>
+#include "platform/win32_compat.h"   /* LONG, InterlockedExchange */
 #endif
 
 /* RECOMP_VKR_STATS=1: where the backend's time goes, once a second. */
-static double s_t[6];            /* draw total, lookup+hash, decode+upload, vkr_draw, flip */
+static double s_t[8];            /* draw total, lookup+hash, decode+upload, vkr_draw, flip, -, decode, create */
 static unsigned s_n[3];          /* draws, texture creates, flips */
 static int s_stats = -1;
 
@@ -41,6 +47,9 @@ static double now_ms(void)
 #endif
 }
 
+extern double g_vkr_alloc_ms;
+extern unsigned g_vkr_allocs;
+
 static void stats_tick(void)
 {
     static double last;
@@ -48,9 +57,17 @@ static void stats_tick(void)
     if (!last) last = t;
     if (t - last < 1000.0)
         return;
-    fprintf(stderr, "[VKRSTAT] draws %u tex-creates %u flips %u | ms/s: draw-total %.0f lookup+hash %.0f"
-            " decode+upload %.0f vkr_draw %.0f flip %.0f\n", s_n[0], s_n[1], s_n[2],
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "SSX3PERF",
+            "[VKRSTAT] draws %u tex-creates %u flips %u | ms/s: draw-total %.0f lookup+hash %.0f"
+            " decode+upload %.0f vkr_draw %.0f flip %.0f", s_n[0], s_n[1], s_n[2],
             s_t[0], s_t[1], s_t[2], s_t[3], s_t[4]);
+#else
+    fprintf(stderr, "[VKRSTAT] draws %u tex-creates %u flips %u | ms/s: draw-total %.0f lookup+hash %.0f"
+            " decode+upload %.0f (decode %.0f, hd+create %.0f, of it %u vkAllocateMemory %.0f) vkr_draw %.0f flip %.0f\n", s_n[0], s_n[1], s_n[2],
+            s_t[0], s_t[1], s_t[2], s_t[6], s_t[7], g_vkr_allocs, g_vkr_alloc_ms, s_t[3], s_t[4]);
+#endif
+    g_vkr_alloc_ms = 0; g_vkr_allocs = 0;
     memset(s_t, 0, sizeof s_t); memset(s_n, 0, sizeof s_n);
     last = t;
 }
@@ -63,8 +80,12 @@ static void stats_tick(void)
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void *xbox_GuestToHost(uint32_t va);   /* any mapped guest range (also the web build) */
-extern void xbox_FramebufferPublishImage(const uint32_t *px, uint32_t w, uint32_t h);
-
+extern void xbox_FramebufferPublishImageVbl(const uint32_t *px, uint32_t w, uint32_t h, double vblank_ms);
+extern int xbox_FramebufferSharedMake(uint32_t w, uint32_t h, void *handles[20], uint8_t luid[8]);
+extern void xbox_FramebufferPublishShared(int tex, uint32_t w, uint32_t h, double vblank_ms);
+extern double xbox_FrameVblankPop(void);
+extern void xbox_FrameVblankFlush(void);
+extern double xbox_VblankLastEdgeMs(void);
 /* Diagnostic counters for the frame-stall watchdog in thread_dump.c: the first
  * tells whether the guest is still submitting frames, the second whether the
  * presenter is still publishing them. */
@@ -72,9 +93,92 @@ volatile unsigned long ssx3_JobsSubmitted, ssx3_FramesPresented;
 extern int ssx3_WidescreenNow(void);
 extern int ssx3_InGame(void);
 extern int ssx3_InGameMenuUp(void);
+extern int ssx3_InGameNow(void);                      /* game_state.c */
+extern const char *ssx3_ScreenNow(void);              /* ssx3_overrides.c */
 extern float ssx3_Aspect(void);
 extern void ssx3_SetAspect(float a);
 extern int xbox_FramebufferClientSize(int *w, int *h);
+
+#if defined(__ANDROID__)
+/* Swapchain present (src/vk/vkr_present_inc.h), wired to the toolkit presenter
+ * through video/vk_present.h. */
+static VkrContext *s_vk;          /* defined below (tentative) */
+#include "video/vk_present.h"
+extern void *xbox_FramebufferWindowWait(int *w, int *h, int timeout_ms);
+extern void xbox_FramebufferPresentMode(int vk);
+extern void *xbox_FramebufferNativeWindow(int *w, int *h);
+extern unsigned xbox_FramebufferGammaSerial(void);
+extern unsigned xbox_FramebufferGammaTexels(uint32_t *out256);
+
+static int vk_present_attach_cb(void *win, int w, int h)
+{
+    return s_vk && vkr_present_attach(s_vk, win, (uint32_t)w, (uint32_t)h);
+}
+
+static void vk_present_window_cb(void *win, int w, int h)
+{
+    /* Called on the SDL thread: only noted; be_flip polls the same values on
+     * the render thread and calls vkr_present_window there (it must not race
+     * the renderer's command buffers). */
+    (void)win; (void)w; (void)h;
+}
+
+static void vk_present_frame_size_cb(int *w, int *h)
+{
+    uint32_t sw = 0, sh = 0;
+    if (!s_vk) { *w = *h = 0; return; }
+    vkr_present_target_size(s_vk, &sw, &sh);
+    *w = (int)sw; *h = (int)sh;
+}
+
+static void vk_present_overlay_tex_cb(const uint32_t *rgba, int w, int h)
+{
+    if (s_vk)
+        vkr_present_overlay_tex(s_vk, rgba, w, h);
+}
+
+static void vk_present_overlays_cb(const XbVkOvlVert *tex, int ntex, const XbVkOvlVert *sol,
+                                   int nsol, const uint32_t *ui, int uw, int uh)
+{
+    if (s_vk)
+        vkr_present_overlays(s_vk, (const VkrOvlVert *)tex, ntex, (const VkrOvlVert *)sol, nsol,
+                             ui, uw, uh);
+}
+
+static unsigned vk_present_frames_cb(void)
+{
+    return (unsigned)ssx3_FramesPresented;
+}
+
+static const XbVkPresent s_vk_present = {
+    vk_present_attach_cb, vk_present_window_cb, vk_present_frame_size_cb,
+    vk_present_overlay_tex_cb, vk_present_overlays_cb, vk_present_frames_cb,
+};
+const XbVkPresent *xbox_vk_present = &s_vk_present;
+
+/* The boot handshake: wait for the SDL window, try the swapchain on it, tell
+ * the presenter which path it takes (1 = Vulkan present, no SDL_Renderer). */
+static void vk_present_boot(void)
+{
+    int ww = 0, hh = 0;
+    void *win;
+    int ok = 0;
+    const char *off = getenv("RECOMP_VK_PRESENT");
+
+    if (off && !strcmp(off, "0")) {
+        /* RECOMP_VK_PRESENT=0: the old readback -> SDL_Renderer present (A/B). */
+        xbox_FramebufferPresentMode(0);
+        fprintf(stderr, "[VKR] present: off (RECOMP_VK_PRESENT=0), SDL renderer path\n");
+        return;
+    }
+    win = xbox_FramebufferWindowWait(&ww, &hh, 20000);
+    if (win && s_vk && vkr_present_attach(s_vk, win, (uint32_t)ww, (uint32_t)hh))
+        ok = 1;
+    xbox_FramebufferPresentMode(ok);
+    fprintf(stderr, "[VKR] present: %s\n", ok ? "window swapchain on (no SDL_Renderer)"
+                                               : "window swapchain unavailable, SDL renderer path");
+}
+#endif
 
 _Static_assert(sizeof(VkrVertex) == sizeof(Nv2aVshOutput),
                "VkrVertex must mirror Nv2aVshOutput");
@@ -91,6 +195,7 @@ _Static_assert(sizeof(VkrVertex) == sizeof(Nv2aVshOutput),
 #define PRIM_POLYGON        10
 
 static VkrContext *s_vk;
+static volatile int s_hf_cut_dump;      /* high FPS, RECOMP_HF_DUMP_CUT: dump around the next cut */
 static uint32_t s_w, s_h, s_zmax;
 static int s_dirty;                     /* drawn since the last flip */
 
@@ -99,7 +204,11 @@ static int s_dirty;                     /* drawn since the last flip */
  * the result into the surface the title flipped, so the executor never
  * waits for the GPU to finish a frame (it did: ~5 ms a flip, a quarter of
  * its time in a race). The copy lands a few ms after the flip. */
-typedef struct { int slot; uint32_t offset, pitch, x, y, w, h; unsigned frame; int shot; } FlipJob;
+typedef struct { int slot; uint32_t offset, pitch, x, y, w, h; unsigned frame; int shot;
+                 double vblank_ms; int extra, last, hold; } FlipJob;
+/* extra: an image between game frames (k); last: the tick's last one;
+ * hold: a game frame whose publish waits for its tick's images (they are
+ * stamped before it: published in stamp order, or the presenter drops it). */   /* vblank: its tick's, for the presenter's pacing */
 static void mbtest_write(const FlipJob *j, const uint8_t *px, uint32_t w, uint32_t h);
 static FlipJob s_jobs[4];
 static int s_job_head, s_job_n;
@@ -307,16 +416,133 @@ static void record_frame(const uint8_t *px, uint32_t w, uint32_t h)
 static double dump_clock(void)
 {
     static double t0;
+#ifdef _WIN32
+    double now = (double)GetTickCount64() / 1000.0;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
+    double now = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#endif
     if (t0 == 0.0)
-        t0 = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9 - t0;
+        t0 = now;
+    return now - t0;
+}
+
+/* RECOMP_HF_CHECK=1 (docs/HIGH-FPS.md 5b/5c): the full image of each game
+ * frame is kept and every image between frames is compared with it --
+ * once a second [HFCHECK]: mean and max per-channel difference (0 for a
+ * pure replay; > 0 once the images are blended with the previous frame). */
+static double img_diff(const uint8_t *a, const uint8_t *b, size_t n, int *mx)
+{
+    double sum = 0;
+    size_t i;
+    for (i = 0; i < n; i += 4) {
+        int c;
+        for (c = 0; c < 3; c++) {
+            int d = (int)a[i + c] - (int)b[i + c];
+            if (d < 0) d = -d;
+            sum += d;
+            if (d > *mx) *mx = d;
+        }
+    }
+    return n ? sum / (double)(n / 4 * 3) : 0.0;
+}
+
+static void ppm_write(const char *name, const uint8_t *px, uint32_t w, uint32_t h)
+{
+    FILE *f = fopen(name, "wb");
+    uint32_t i;
+    if (!f) return;
+    fprintf(f, "P6\n%u %u\n255\n", w, h);
+    for (i = 0; i < w * h; i++) {
+        uint8_t rgb[3] = { px[i * 4 + 2], px[i * 4 + 1], px[i * 4 + 0] };   /* BGRA */
+        fwrite(rgb, 1, 3, f);
+    }
+    fclose(f);
+}
+
+static void hf_check(int slot, int extra)
+{
+    static uint8_t *keep[2];                    /* [1] = the newest game frame, [0] the one before */
+    static size_t keep_n;
+    static uint32_t kw, kh;
+    static double step_sum, img_sum, t0;
+    static int step_n, img_n, step_mx, img_mx, frames, dump_at = -2;
+    static const char *dump_list;
+    static int on = -1;
+    uint32_t w, h;
+    const uint8_t *full;
+    size_t n;
+    if (on < 0) on = getenv("RECOMP_HF_CHECK") != NULL;
+    if (dump_at == -2) {                        /* RECOMP_HF_DUMP=<frame>[,<frame>...] */
+        dump_list = getenv("RECOMP_HF_DUMP");
+        dump_at = dump_list ? atoi(dump_list) : -1;
+    }
+    if (!on || !(full = vkr_frame_pixels_full(s_vk, slot, &w, &h)))
+        return;
+    n = (size_t)w * h * 4;
+    if (keep_n < n) {
+        free(keep[0]); free(keep[1]);
+        keep[0] = (uint8_t *)calloc(1, n); keep[1] = (uint8_t *)calloc(1, n);
+        keep_n = keep[0] && keep[1] ? n : 0;
+        if (!keep_n) return;
+    }
+    if (!extra) {
+        uint8_t *t = keep[0];
+        keep[0] = keep[1]; keep[1] = t;
+        memcpy(keep[1], full, n);
+        if (w == kw && h == kh) {
+            step_sum += img_diff(keep[1], keep[0], n, &step_mx);   /* game frame step N-1 -> N */
+            step_n++;
+        }
+        kw = w; kh = h;
+        frames++;
+    } else if (w == kw && h == kh) {
+        img_sum += img_diff(full, keep[1], n, &img_mx);              /* image vs frame N */
+        img_n++;
+        if ((dump_at >= 0 && frames >= dump_at) || s_hf_cut_dump) {
+            char nm[64];
+            s_hf_cut_dump = 0;
+            snprintf(nm, sizeof nm, "hf_%05d_a_prev.ppm", frames); ppm_write(nm, keep[0], w, h);
+            snprintf(nm, sizeof nm, "hf_%05d_b_between.ppm", frames); ppm_write(nm, full, w, h);
+            snprintf(nm, sizeof nm, "hf_%05d_c_next.ppm", frames); ppm_write(nm, keep[1], w, h);
+            fprintf(stderr, "[HFCHECK] dumped game frame %d-1, the image between, and %d\n", frames, frames);
+            dump_at = -1;
+            if (dump_list) {                    /* the next frame in the list */
+                const char *c = strchr(dump_list, ',');
+                dump_list = c ? c + 1 : NULL;
+                dump_at = dump_list ? atoi(dump_list) : -1;
+            }
+        }
+    }
+    if (now_ms() - t0 >= 1000.0) {
+        fprintf(stderr, "[HFCHECK] game step N-1 -> N: mean |diff| %.3f (max %d, %d frames); "
+                        "image vs N: mean %.3f (max %d, %d images)\n",
+                step_n ? step_sum / step_n : 0.0, step_mx, step_n, img_n ? img_sum / img_n : 0.0, img_mx, img_n);
+        step_sum = img_sum = 0; step_n = img_n = step_mx = img_mx = 0; t0 = now_ms();
+    }
+}
+
+/* The game frame held back until its tick's images are out (flip thread). */
+static struct { int tex; uint32_t w, h; double vbl; int drop; } s_held = { -1 };
+extern void xbox_FramebufferSharedRelease(int i);
+
+/* Publish (or, not on the grid, hand back) the held game frame. */
+static void held_out(void)
+{
+    if (s_held.tex < 0)
+        return;
+    if (s_held.drop)
+        xbox_FramebufferSharedRelease(s_held.tex);
+    else
+        xbox_FramebufferPublishShared(s_held.tex, s_held.w, s_held.h, s_held.vbl);
+    s_held.tex = -1;
 }
 
 static void *flip_thread(void *unused)
 {
     (void)unused;
+    ssx3_TuneThread("flip", 0);
 #ifdef _WIN32
     ssx3_flip_tid = (uint32_t)GetCurrentThreadId();
 #endif
@@ -329,11 +555,36 @@ static void *flip_thread(void *unused)
             pthread_cond_wait(&s_job_cond, &s_job_lock);
         j = s_jobs[s_job_head];
         pthread_mutex_unlock(&s_job_lock);
+        if (j.extra) {
+            /* An image between game frames (docs/HIGH-FPS.md): only for the
+             * window, at its own time. */
+            uint32_t tw, th;
+            int tex;
+            (void)vkr_frame_pixels(s_vk, j.slot);        /* waits for its GPU work */
+            hf_check(j.slot, 1);
+            tex = vkr_frame_shared(s_vk, j.slot, &tw, &th);
+            if (tex >= 0)
+                xbox_FramebufferPublishShared(tex, tw, th, j.vblank_ms);
+            if (j.last && s_held.tex >= 0) {             /* the tick's game frame, after its images */
+                s_held.drop = j.hold == 2;                   /* (hold on the last image: 2 = not on the grid) */
+                if (j.hold == 1) s_held.vbl = j.vblank_ms + 0.01;
+                held_out();
+            }
+            pthread_mutex_lock(&s_job_lock);
+            s_job_head = (s_job_head + 1) % 4;
+            s_job_n--;
+            pthread_mutex_unlock(&s_job_lock);
+            vkr_frame_release(s_vk, j.slot);
+            continue;
+        }
         px = vkr_frame_pixels(s_vk, j.slot);
-        if (px) {
-            uint8_t *surf = (uint8_t *)xbox_GuestToHost(j.offset);
-            uint32_t fw, fh;
-            const uint8_t *full;
+        if (px)
+            hf_check(j.slot, 0);
+        {
+            if (px) {
+                uint8_t *surf = (uint8_t *)xbox_GuestToHost(j.offset);
+                const uint8_t *full;
+                uint32_t fw = 0, fh = 0;
             for (y = 0; y < j.h; y++)
                 memcpy(surf + (size_t)(j.y + y) * j.pitch + (size_t)j.x * 4,
                        px + (size_t)y * j.w * 4, (size_t)j.w * 4);
@@ -363,6 +614,30 @@ static void *flip_thread(void *unused)
                 }
             }
             /* Higher internal resolution: the window shows the full image. */
+            {
+                /* Copied into a shared texture on the GPU: hand it to the window. */
+                uint32_t tw, th;
+                int tex = vkr_frame_shared(s_vk, j.slot, &tw, &th);
+                held_out();                                /* an earlier tick's, never released */
+                if (tex >= 0 && j.hold) {
+                    s_held.tex = tex; s_held.w = tw; s_held.h = th; s_held.vbl = j.vblank_ms;
+                    s_held.drop = 0;
+                    tex = -1;                               /* published after its images */
+                }
+                if (tex >= 0) {
+                    /* Frame rates above 60 (RECOMP_FPS, docs/HIGH-FPS.md):
+                     * the frame's K images, k/K of a 60 Hz tick apart (the
+                     * presenter paces each by its own time). */
+                    int nx = vkr_frame_shared_extra(s_vk, j.slot, -1), k;
+                    xbox_FramebufferPublishShared(tex, tw, th, j.vblank_ms);
+                    for (k = 0; k < nx; k++) {
+                        int x = vkr_frame_shared_extra(s_vk, j.slot, k);
+                        if (x >= 0)
+                            xbox_FramebufferPublishShared(x, tw, th,
+                                                          j.vblank_ms + (1000.0 / 60.0) * (k + 1) / (nx + 1));
+                    }
+                }
+            }
             full = vkr_frame_pixels_full(s_vk, j.slot, &fw, &fh);
             if (full) {
                 {
@@ -392,12 +667,24 @@ static void *flip_thread(void *unused)
                         fprintf(stderr, "[VKR] dumped %s: %ux%u\n", path, fw, fh);
                     }
                 }
-                xbox_FramebufferPublishImage((const uint32_t *)full, fw, fh);
+                /* One publish per frame: the plain call before the Vbl one (a
+                 * leftover of the v0.2.12 merge) made the presenter
+                 * gamma-copy the whole image a second time on this thread --
+                 * the path a phone's frame rate gives up first
+                 * (docs/android/PERF.md). */
+                xbox_FramebufferPublishImageVbl((const uint32_t *)full, fw, fh, j.vblank_ms);
                 ssx3_FramesPresented++;
+                vkr_frame_published();
                 record_frame(full, fw, fh);
+            } else if (vkr_present_active(s_vk)) {
+                /* The frame went to the window swapchain in vkr_flip_submit:
+                 * the GPU finished it (the fence above), so it is on screen. */
+                ssx3_FramesPresented++;
+                vkr_frame_published();
             }
             if (full && j.shot)
                 mbtest_write(&j, full, fw, fh);
+            }
         }
         pthread_mutex_lock(&s_job_lock);
         s_job_head = (s_job_head + 1) % 4;
@@ -705,7 +992,11 @@ static void bind_textures(VkrDrawState *st)
             uint32_t *px = (uint32_t *)malloc((size_t)ti.width * rows * 4);
             int rt = is_rt(ti.offset), j;
             uint64_t key = ti.hash;
-            if (px && nv2a_exec_tex_decode(k, px)) {
+            double td0 = s_stats ? now_ms() : 0;
+            int decoded = px && nv2a_exec_tex_decode(k, px);
+            if (s_stats) s_t[6] += now_ms() - td0;
+            if (decoded) {
+                double tc0 = s_stats ? now_ms() : 0;
                 /* A render target redrawn every frame: one texture per
                  * address, updated in place, not a new one per frame. */
                 VkrTex *old = NULL;
@@ -715,7 +1006,7 @@ static void bind_textures(VkrDrawState *st)
                      * key nothing looks up, so the next frame tries again. */
                     uint64_t pk = hdtex_key(px, ti.width, ti.height);
                     int r;
-                    hdtex_dump(pk, px, ti.width, ti.height, ti.format);
+                    hdtex_dump(pk, ti.offset, now_ms(), px, ti.width, ti.height, ti.format);
                     r = hdtex_get(s_vk, pk, ti.hash, &tex);
                     if (r < 0)
                         key = ti.hash ^ 0x8000000000000000ull;
@@ -739,6 +1030,7 @@ static void bind_textures(VkrDrawState *st)
                         s_nrt_tex++;
                     }
                 }
+                if (s_stats) s_t[7] += now_ms() - tc0;
             }
             free(px);
             if (s_stats) { s_t[2] += now_ms() - t1; s_n[1]++; }
@@ -1056,26 +1348,53 @@ typedef struct { HudBox b; float shift, pending, from; int pend_n; unsigned chan
 #define HUD_FLICKER   90               /* a change undone within this many frames is a flicker */
 
 static HudBox   s_hud_boxes[HUD_MAX_BOXES];    /* this frame's pieces */
+static float    s_hud_box_shift[HUD_MAX_BOXES];/* ... and the shift each was drawn with */
 static int      s_hud_nboxes;
+/* This frame's wide pieces (panel bodies, over HUD_PIECE_MAX) and their
+ * shifts: text drawn over one goes with it on its first frame. */
+#define HUD_MAX_WIDE 64
+static HudBox   s_hud_wide[HUD_MAX_WIDE];
+static float    s_hud_wide_shift[HUD_MAX_WIDE];
+static int      s_hud_nwide;
 static HudGroup s_hud_groups[HUD_MAX_BOXES];   /* last frame's elements */
 static int      s_hud_ngroups;
 static int      s_hud_trace = -1, s_hud_trace_frame, s_hud_order;
 static int      s_hud_menu;                    /* a menu was up this frame */
+/* Menu or not, decided once per frame at the flip before it (be_flip), not
+ * per draw. This runs on the GPU executor, frames behind the game, and read
+ * the game's screen state live: a menu opening mid-frame, or a screen's
+ * state word read while the game changed it (briefing 4 -> 5), split one
+ * frame into half menu layout, half HUD layout -- a flicker as the briefing
+ * and the end-of-race menus came up. Held HUD_MENU_HOLD frames after the
+ * menu was last seen, so its closing frames (still in flight) and a stray
+ * read keep the middle. -1: not decided yet (the first frame). */
+#define HUD_MENU_HOLD 30
+static int      s_hud_frame_menu = -1, s_hud_menu_hold;
 static double   s_hud_trace_t;
 
 /* The layout runs in widescreen in game; with a menu up its pieces are still
  * recorded (so the first frame after the menu closes knows its elements) but
  * nothing moves. */
+static volatile int s_hud_edges = -1;   /* RECOMP_HUD_EDGES; the settings menu */
+
+static unsigned s_hud_gen;      /* the settings generation s_hud_edges was read at */
+
+static int hud_edges_setting(void)
+{
+    if (s_hud_edges < 0 || s_hud_gen != ssx3_SettingsGeneration()) {
+        const char *e = getenv("RECOMP_HUD_EDGES");
+        s_hud_edges = !(e && *e == '0');
+        s_hud_gen = ssx3_SettingsGeneration();
+    }
+    return s_hud_edges;
+}
+
+void ssx3_LiveHudEdges(int on) { s_hud_edges = on != 0; s_hud_gen = ssx3_SettingsGeneration(); }
+int ssx3_LiveHudEdgesOn(void) { return hud_edges_setting(); }
+
 static int hud_edges_on(void)
 {
-    static int on = -1;
-    static unsigned gen;
-    if (on < 0 || gen != ssx3_SettingsGeneration()) {
-        const char *e = getenv("RECOMP_HUD_EDGES");
-        on = !(e && *e == '0');
-        gen = ssx3_SettingsGeneration();
-    }
-    return on && ssx3_WidescreenNow();
+    return hud_edges_setting() && ssx3_WidescreenNow();
 }
 
 static int hud_near(const HudBox *a, const HudBox *b, float dx)
@@ -1284,6 +1603,7 @@ static void hud_build_groups(void)
                     s_hud_groups[i].b.y1, s_hud_groups[i].shift);
     }
     s_hud_nboxes = 0;
+    s_hud_nwide = 0;
 }
 
 static float hud_traced(const HudBox *b, uint32_t n, float shift, const char *why)
@@ -1291,6 +1611,14 @@ static float hud_traced(const HudBox *b, uint32_t n, float shift, const char *wh
     if (s_hud_trace_frame)
         fprintf(stderr, "[HUD] #%d box %.0f-%.0f x %.0f-%.0f n %u shift %+.3f %s\n",
                 s_hud_order, b->x0, b->x1, b->y0, b->y1, n, shift, why);
+    return shift;
+}
+
+/* The shift the piece just recorded (the last of s_hud_boxes) is drawn with. */
+static float hud_set_shift(float shift)
+{
+    if (s_hud_nboxes > 0)
+        s_hud_box_shift[s_hud_nboxes - 1] = shift;
     return shift;
 }
 
@@ -1302,7 +1630,7 @@ static float hud_shift(const Nv2aVshOutput *v, uint32_t n)
     int g, menu;
     if (!n || !hud_edges_on())
         return 0.0f;
-    menu = ssx3_InGameMenuUp();
+    menu = s_hud_frame_menu >= 0 ? s_hud_frame_menu : ssx3_InGameMenuUp();
     s_hud_menu |= menu;
     for (i = 0; i < n; i++) {
         if (v[i].pos[3] != 1.0f)
@@ -1315,10 +1643,18 @@ static float hud_shift(const Nv2aVshOutput *v, uint32_t n)
     s_hud_order++;
     if (b.x1 - b.x0 > gw * 0.9f)
         return hud_traced(&b, n, 0.0f, "full width");
-    if (b.x1 - b.x0 > gw * HUD_PIECE_MAX)
-        return hud_traced(&b, n, menu ? 0.0f : hud_place(&b), "wide: alone, by its centre");
-    if (s_hud_nboxes < HUD_MAX_BOXES)
+    if (b.x1 - b.x0 > gw * HUD_PIECE_MAX) {
+        float sh = menu ? 0.0f : hud_place(&b);
+        if (s_hud_nwide < HUD_MAX_WIDE) {
+            s_hud_wide[s_hud_nwide] = b;
+            s_hud_wide_shift[s_hud_nwide++] = sh;
+        }
+        return hud_traced(&b, n, sh, "wide: alone, by its centre");
+    }
+    if (s_hud_nboxes < HUD_MAX_BOXES) {
+        s_hud_box_shift[s_hud_nboxes] = 0.0f;
         s_hud_boxes[s_hud_nboxes++] = b;
+    }
     if (menu)
         return hud_traced(&b, n, 0.0f, "menu up: recorded, not moved");
     {
@@ -1333,9 +1669,31 @@ static float hud_shift(const Nv2aVshOutput *v, uint32_t n)
             }
         }
         if (best >= 0)
-            return hud_traced(&b, n, s_hud_groups[best].shift, "in last frame's element");
+            return hud_set_shift(hud_traced(&b, n, s_hud_groups[best].shift, "in last frame's element"));
     }
-    return hud_traced(&b, n, hud_place(&b), "new: by its own centre");
+    {
+        /* A new element's pieces arrive one draw at a time and the element
+         * is only known at the flip. Placed each by its own centre, a text
+         * across a third's line came apart for its first frame -- the race
+         * HUD on the first frame after the briefing ("6 48 60", "SUPE R"),
+         * the briefing title while the panel closed ("R&B -    Slopestyle").
+         * A piece that touches one already drawn this frame, or lies on a
+         * wide panel drawn this frame, goes with it. RECOMP_HUD_SAMEFRAME=0:
+         * the old rule (A/B). */
+        static int same = -1;
+        int k;
+        if (same < 0) { const char *e = getenv("RECOMP_HUD_SAMEFRAME"); same = !(e && *e == '0'); }
+        for (k = same ? s_hud_nboxes - 2 : -1; k >= 0; k--)
+            if (hud_touch(&b, &s_hud_boxes[k]))
+                return hud_set_shift(hud_traced(&b, n, s_hud_box_shift[k], "new: with a piece of this frame"));
+        for (k = same ? s_hud_nwide - 1 : -1; k >= 0; k--) {
+            const HudBox *w = &s_hud_wide[k];
+            if (b.x0 >= w->x0 - HUD_TOUCH_PX && b.x1 <= w->x1 + HUD_TOUCH_PX
+                && b.y0 >= w->y0 - HUD_TOUCH_PX && b.y1 <= w->y1 + HUD_TOUCH_PX)
+                return hud_set_shift(hud_traced(&b, n, s_hud_wide_shift[k], "new: on a wide panel of this frame"));
+        }
+    }
+    return hud_set_shift(hud_traced(&b, n, hud_place(&b), "new: by its own centre"));
 }
 
 /* Vertex 0 of a GPU-path draw through the CPU interpreter (the program and
@@ -1919,6 +2277,69 @@ int ssx3_LiveShadowsOn(void)
     return !s_no_shadows;
 }
 
+/* The in-game settings menu (src/settings_menu.c): render settings, handed
+ * over here from its thread and applied on the render thread at the next
+ * flip (live_apply), where the target may be rebuilt. -1 = no change. */
+static volatile LONG s_live_pending;
+static volatile LONG s_live_val[6] = {-1, -1, -1, -1, -1, -1};   /* height, msaa, aniso,
+                                                                  * mblur x100, crt,
+                                                                  * dynamic-resolution height */
+
+/* Dynamic resolution (src/dynamic_res.c): while a race runs, the render
+ * height follows the presented frame rate, from the height the renderer
+ * actually chose (RECOMP_RES after the RECOMP_RES_AUTO GPU-tier cap) down to
+ * the configured floor (RECOMP_DYN_RES=1 turns it on). */
+static Ssx3DynRes s_dyn;
+
+static void dynres_init(void)
+{
+    ssx3_DynResInitFromEnv(&s_dyn, vkr_render_height(s_vk));
+    if (s_dyn.cfg.enabled)
+        fprintf(stderr, "[DYN] dynamic resolution on: max %u lines, target %.0f FPS, "
+                "min %.0f%%, hold %.0f s\n", s_dyn.cfg.max_height, s_dyn.cfg.target_fps,
+                s_dyn.cfg.min_percent, s_dyn.cfg.hold_ms / 1000.0);
+}
+
+/* Only a running race is measured: loading, the briefing, the pause menu,
+ * results and every frontend screen are excluded (ssx3_ScreenNow says "in
+ * game" only while ingame with no in-game screen up). */
+static int dynres_measurable(void)
+{
+    const char *scr;
+
+    if (!ssx3_InGameNow() || ssx3_InGameMenuUp())
+        return 0;
+    scr = ssx3_ScreenNow();
+    return scr && !strcmp(scr, "in game");
+}
+
+void ssx3_LiveRender(int what, int value)
+{
+    if (what < 0 || what >= 6)
+        return;
+    InterlockedExchange(&s_live_val[what], value);
+    InterlockedExchange(&s_live_pending, 1);
+}
+
+static void live_apply(void)
+{
+    LONG v;
+    int rebuild = 0;
+    if (!s_vk || !InterlockedExchange(&s_live_pending, 0))
+        return;
+    if ((v = InterlockedExchange(&s_live_val[5], -1)) >= 0) rebuild |= vkr_live_height(s_vk, (uint32_t)v);
+    if ((v = InterlockedExchange(&s_live_val[0], -1)) >= 0) {
+        ssx3_DynResSetMaxHeight(&s_dyn, (uint32_t)v);   /* a new ceiling */
+        rebuild |= vkr_live_height(s_vk, (uint32_t)v);
+    }
+    if ((v = InterlockedExchange(&s_live_val[1], -1)) >= 0) rebuild |= vkr_live_msaa(s_vk, (int)v);
+    if ((v = InterlockedExchange(&s_live_val[2], -1)) >= 0) vkr_live_aniso(s_vk, (float)v);
+    if ((v = InterlockedExchange(&s_live_val[3], -1)) >= 0) rebuild |= vkr_live_mblur(s_vk, (float)v / 100.0f);
+    if ((v = InterlockedExchange(&s_live_val[4], -1)) >= 0) rebuild |= vkr_live_crt(s_vk, (int)v);
+    if (rebuild && s_w && !vkr_set_target(s_vk, s_w, s_h, (float)s_zmax))
+        s_w = s_h = 0;      /* rebuilt at the next draw */
+}
+
 /* for the player mark's state line: 0 without a renderer */
 int ssx3_RenderInfo(uint32_t *w, uint32_t *h, uint32_t *msaa, uint64_t *tex_bytes)
 {
@@ -1926,6 +2347,325 @@ int ssx3_RenderInfo(uint32_t *w, uint32_t *h, uint32_t *msaa, uint64_t *tex_byte
         return 0;
     vkr_info(s_vk, w, h, msaa, tex_bytes);
     return 1;
+}
+
+/* ---- High frame rates: the game frame recorded and replayed --------------
+ * (docs/HIGH-FPS.md 5b/5c) With RECOMP_FPS above 60 (and RECOMP_HF_REPLAY
+ * not 0) every clear and main-target draw of a game frame is recorded --
+ * target, the finished draw state (textures bound), copies of the inputs /
+ * vertices, indices, program words and constants -- and after the frame's
+ * own flip it is replayed K-1 times into the main target, each ending in an
+ * extra submit whose image goes only to the window (vkr_hf_extra), stamped
+ * k/K of a tick after the frame. Offscreen targets (shadow maps, drawn in
+ * software) are not replayed: the images sample the frame's own. */
+enum { HF_CLEAR = 1, HF_VSH, HF_CPU };
+typedef struct {
+    int op;
+    Nv2aTarget t;
+    VkrDrawState st;
+    uint32_t prim, n, nin, nins, hash, k, flags, argb;
+    float depth;
+    size_t in, prog, consts, idx;        /* offsets into the arena */
+    uint64_t key;                        /* matching with the previous frame (5c) */
+    int is2d;                            /* HUD / menus (w == 1): never blended (digits morph) */
+} HfOp;
+/* Two recordings: [s_hf_cur] this game frame's, the other the previous
+ * frame's (the draws are blended with it). */
+static HfOp   *s_hf_opsv[2];
+static int     s_hf_nopsv[2], s_hf_capv[2];
+static uint8_t *s_hf_arenav[2];
+static size_t  s_hf_usedv[2], s_hf_sizev[2];
+static int     s_hf_cur;
+#define s_hf_ops   s_hf_opsv[s_hf_cur]
+#define s_hf_nops  s_hf_nopsv[s_hf_cur]
+#define s_hf_cap   s_hf_capv[s_hf_cur]
+#define s_hf_arena s_hf_arenav[s_hf_cur]
+#define s_hf_used  s_hf_usedv[s_hf_cur]
+#define s_hf_size  s_hf_sizev[s_hf_cur]
+static int     s_hf_on = -1, s_hf_k = 1, s_hf_replaying;
+static int     hf_is2d;                          /* the current draw's 2D test (be_draw_vsh) */
+static double  s_hf_vbl;
+
+static int hf_rec_on(void)
+{
+    if (s_hf_on < 0) {
+        const char *f = getenv("RECOMP_FPS"), *r = getenv("RECOMP_HF_REPLAY");
+        int fps = f && *f ? atoi(f) : 60;
+        s_hf_k = fps == 60 ? 1 : fps <= 0 ? 4 : (fps + 30) / 60;
+        if (s_hf_k > 4) s_hf_k = 4;
+        s_hf_on = s_hf_k > 1 && !(r && r[0] == '0');
+        if (s_hf_on)
+            fprintf(stderr, "[HFPS] game frames replayed %d times each for %d images per tick\n",
+                    s_hf_k - 1, s_hf_k);
+    }
+    /* the images between game frames reach the window only through the
+     * shared textures: none at the native resolution (480p) */
+    return s_hf_on && !s_hf_replaying && vkr_shared_active(s_vk);
+}
+
+static size_t hf_keep(const void *p, size_t n)
+{
+    size_t at;
+    if (s_hf_used + n > s_hf_size) {
+        size_t ns = s_hf_size ? s_hf_size * 2 : (size_t)32 << 20;
+        uint8_t *a;
+        while (ns < s_hf_used + n) ns *= 2;
+        a = (uint8_t *)realloc(s_hf_arena, ns);
+        if (!a) return (size_t)-1;
+        s_hf_arena = a; s_hf_size = ns;
+    }
+    at = s_hf_used;
+    if (p) memcpy(s_hf_arena + at, p, n);
+    s_hf_used += (n + 15) & ~(size_t)15;
+    return at;
+}
+
+static HfOp *hf_op(void)
+{
+    if (s_hf_nops == s_hf_cap) {
+        int nc = s_hf_cap ? s_hf_cap * 2 : 4096;
+        HfOp *o = (HfOp *)realloc(s_hf_ops, (size_t)nc * sizeof *o);
+        if (!o) return NULL;
+        s_hf_ops = o; s_hf_cap = nc;
+    }
+    return &s_hf_ops[s_hf_nops++];
+}
+
+static int be_clear(const Nv2aTarget *t, uint32_t flags, uint32_t argb, float depth);
+static int pick_target(const Nv2aTarget *t, int *offscreen);
+
+/* Each draw of this frame paired with the previous frame's (the k-th with
+ * a key with the k-th with that key): s_hf_match[i] = its index there, -1
+ * none. */
+static int *s_hf_match;
+static int  s_hf_match_cap;
+
+static void hf_pair(void)
+{
+    enum { HB = 16384 };
+    static int head[HB], *next, *cursor, ncap;
+    int np = s_hf_nopsv[s_hf_cur ^ 1], nc = s_hf_nopsv[s_hf_cur], i;
+    const HfOp *pv = s_hf_opsv[s_hf_cur ^ 1], *cv = s_hf_opsv[s_hf_cur];
+    if (s_hf_match_cap < nc) {
+        free(s_hf_match);
+        s_hf_match = (int *)malloc((size_t)nc * sizeof(int));
+        s_hf_match_cap = s_hf_match ? nc : 0;
+        if (!s_hf_match) return;
+    }
+    if (ncap < np) {
+        free(next);
+        next = (int *)malloc((size_t)np * sizeof(int));
+        ncap = next ? np : 0;
+    }
+    for (i = 0; i < HB; i++) head[i] = -1;
+    (void)cursor;
+    /* chains in reverse so the first occurrence is taken first */
+    for (i = np - 1; i >= 0 && next; i--) {
+        int b;
+        if (pv[i].op != HF_VSH) continue;
+        b = (int)(pv[i].key % HB);
+        next[i] = head[b];
+        head[b] = i;
+    }
+    for (i = 0; i < nc; i++) {
+        /* Among the previous frame's unused draws with this key, the one
+         * whose vertex-0 inputs are closest (instances of one mesh -- trees,
+         * fence segments -- need not come in the same order every frame). */
+        int b, j, *link, *best_link = NULL, best = -1, seen = 0;
+        float best_d = 3.0e38f;
+        const float *a;
+        s_hf_match[i] = -1;
+        if (cv[i].op != HF_VSH || !next) continue;
+        a = (const float *)(s_hf_arenav[s_hf_cur] + cv[i].in);
+        b = (int)(cv[i].key % HB);
+        link = &head[b];
+        for (j = *link; j >= 0 && seen < 64; link = &next[j], j = *link) {
+            const float *q;
+            float d = 0.0f;
+            int z, m;
+            if (pv[j].key != cv[i].key || pv[j].n != cv[i].n || pv[j].nin != cv[i].nin)
+                continue;
+            seen++;
+            q = (const float *)(s_hf_arenav[s_hf_cur ^ 1] + pv[j].in);
+            m = (int)(cv[i].nin ? cv[i].nin : 1) * 4;
+            for (z = 0; z < m; z++) {
+                float x = a[z] - q[z];
+                d += x * x;
+            }
+            if (d < best_d) { best_d = d; best = j; best_link = link; }
+            if (d == 0.0f) break;
+        }
+        if (best >= 0) {
+            s_hf_match[i] = best;
+            *best_link = next[best];            /* used: unlink */
+        }
+    }
+    {
+        /* Cuts and teleports (item 6): a matched draw whose vertex-0 inputs
+         * (the transform rides there, a2..a5) changed by more than half
+         * their own size since the previous frame is not blended -- RELATIVE,
+         * because these values are camera-relative: a distant object moves
+         * hundreds of units when the camera turns a degree (~1.7%), a cut or
+         * a reset changes them by ~100%. More than 70% of the matched draws
+         * jumping = a cut (camera switch, race start, reset): nothing is
+         * blended that frame. RECOMP_HF_JUMP=<ratio> (default 0.5). */
+        static float lim = -1.0f;
+        int nm = 0, nj = 0;
+        const uint8_t *pa = s_hf_arenav[s_hf_cur ^ 1], *ca = s_hf_arenav[s_hf_cur];
+        if (lim < 0.0f) {
+            const char *e = getenv("RECOMP_HF_JUMP");
+            lim = e && *e ? (float)atof(e) : 0.5f;
+        }
+        for (i = 0; i < nc; i++) {
+            int j = s_hf_match[i], q, m;
+            const float *a, *b;
+            float d = 0.0f;
+            if (j < 0) continue;
+            nm++;
+            a = (const float *)(ca + cv[i].in); b = (const float *)(pa + pv[j].in);
+            m = (int)(cv[i].nin ? cv[i].nin : 1) * 4;
+            for (q = 0; q < m; q += 4) {             /* per attribute: |a-b| / max(|a|,|b|) */
+                float dd = 0.0f, na = 0.0f, nb = 0.0f, r;
+                int cc;
+                for (cc = 0; cc < 4; cc++) {
+                    float x = a[q + cc] - b[q + cc];
+                    dd += x * x; na += a[q + cc] * a[q + cc]; nb += b[q + cc] * b[q + cc];
+                }
+                r = sqrtf(dd) / (sqrtf(na > nb ? na : nb) + 1.0f);
+                if (r > d) d = r;
+            }
+            {   /* RECOMP_HF_JUMPLOG=1: per second, how far matched draws' vertex 0 moved */
+                static int on = -1;
+                static unsigned hist[8], att[16];
+                static double t0;
+                if (on < 0) on = getenv("RECOMP_HF_JUMPLOG") != NULL;
+                if (on) {
+                    int bkt = d < 0.001f ? 0 : d < 0.01f ? 1 : d < 0.05f ? 2 : d < 0.2f ? 3 : d < 0.5f ? 4 : d < 1.0f ? 5 : 6;
+                    hist[bkt]++;
+                    if (d >= 0.5f)              /* which attribute moved most */
+                        for (q = 0; q < m; q += 4) {
+                            float dd = 0.0f, na = 0.0f, nb = 0.0f;
+                            int cc;
+                            for (cc = 0; cc < 4; cc++) {
+                                float x = a[q + cc] - b[q + cc];
+                                dd += x * x; na += a[q + cc] * a[q + cc]; nb += b[q + cc] * b[q + cc];
+                            }
+                            if (sqrtf(dd) / (sqrtf(na > nb ? na : nb) + 1.0f) >= d * 0.999f) {
+                                att[q / 4 < 16 ? q / 4 : 15]++;
+                                break;
+                            }
+                        }
+                    if (now_ms() - t0 >= 1000.0) {
+                        fprintf(stderr, "[HFJUMP] relative <.001 %u, <.01 %u, <.05 %u, <.2 %u, <.5 %u, <1 %u, more %u;"
+                                " big ones by attribute: a0 %u a1 %u a2 %u a3 %u a4 %u a5 %u a6 %u a7 %u a8 %u\n",
+                                hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6],
+                                att[0], att[1], att[2], att[3], att[4], att[5], att[6], att[7], att[8]);
+                        memset(hist, 0, sizeof hist); memset(att, 0, sizeof att); t0 = now_ms();
+                    }
+                }
+            }
+            {   /* the constants too: the camera may ride there (relative, per register) */
+                const float (*ka)[4] = (const float (*)[4])(ca + cv[i].consts);
+                const float (*kb)[4] = (const float (*)[4])(pa + pv[j].consts);
+                float dk = 0.0f;
+                int r, worst = -1;
+                for (r = 0; r < 192; r++) {
+                    float dd = 0.0f, na = 0.0f, nb = 0.0f, x;
+                    int cc;
+                    for (cc = 0; cc < 4; cc++) {
+                        x = ka[r][cc] - kb[r][cc];
+                        dd += x * x; na += ka[r][cc] * ka[r][cc]; nb += kb[r][cc] * kb[r][cc];
+                    }
+                    x = sqrtf(dd) / (sqrtf(na > nb ? na : nb) + 1e-3f);
+                    if (x > dk) { dk = x; worst = r; }
+                }
+                {
+                    static int on = -1;
+                    static unsigned hist[7], reg[192];
+                    static double t0;
+                    if (on < 0) on = getenv("RECOMP_HF_JUMPLOG") != NULL;
+                    if (on) {
+                        int bkt = dk < 0.001f ? 0 : dk < 0.01f ? 1 : dk < 0.05f ? 2 : dk < 0.2f ? 3 : dk < 0.5f ? 4 : dk < 1.0f ? 5 : 6;
+                        hist[bkt]++;
+                        if (dk >= 0.5f && worst >= 0) reg[worst]++;
+                        if (now_ms() - t0 >= 1000.0) {
+                            char b[256];
+                            int l = 0, rr, top;
+                            for (top = 0; top < 4; top++) {        /* the 4 registers jumping most often */
+                                int bi = -1;
+                                for (rr = 0; rr < 192; rr++)
+                                    if (reg[rr] && (bi < 0 || reg[rr] > reg[bi])) bi = rr;
+                                if (bi < 0) break;
+                                l += snprintf(b + l, sizeof b - (size_t)l, " c%d x%u", bi, reg[bi]);
+                                reg[bi] = 0;
+                            }
+                            b[l] = 0;
+                            fprintf(stderr, "[HFJUMPC] constants relative <.001 %u, <.01 %u, <.05 %u, <.2 %u, "
+                                    "<.5 %u, <1 %u, more %u; jumping:%s\n", hist[0], hist[1], hist[2], hist[3],
+                                    hist[4], hist[5], hist[6], b);
+                            memset(hist, 0, sizeof hist); memset(reg, 0, sizeof reg); t0 = now_ms();
+                        }
+                    }
+                }
+            }
+            if (d > lim) { s_hf_match[i] = -1; nj++; }
+        }
+        if (nm && nj * 10 > nm * 7) {
+            for (i = 0; i < nc; i++) s_hf_match[i] = -1;
+            if (getenv("RECOMP_FPS_STATS"))
+                fprintf(stderr, "[HFPS] cut: %d of %d matched draws jumped, frame not blended\n", nj, nm);
+            {
+                static int once;
+                if (!once && getenv("RECOMP_HF_DUMP_CUT") && s_draw_frame > 1500) {
+                    once = 1;
+                    s_hf_cut_dump = 1;
+                }
+            }
+        }
+    }
+}
+
+/* Replay the recorded frame once into the main target at t (the caller wraps
+ * it in vkr_hf_extra and an extra submit): matched draws blended with the
+ * previous frame's by t (xbox_vsh.vert), the rest as they are. */
+static void hf_replay(float t)
+{
+    int i, off;
+    const HfOp *pv = s_hf_opsv[s_hf_cur ^ 1];
+    const uint8_t *pa = s_hf_arenav[s_hf_cur ^ 1];
+    static int blend = -1;
+    if (blend < 0) blend = !(getenv("RECOMP_HF_BLEND") && getenv("RECOMP_HF_BLEND")[0] == '0');
+    s_hf_replaying = 1;
+    for (i = 0; i < s_hf_nops; i++) {
+        HfOp *o = &s_hf_ops[i];
+        if (o->op == HF_CLEAR) {
+            be_clear(&o->t, o->flags, o->argb, o->depth);
+            continue;
+        }
+        if (!pick_target(&o->t, &off) || off)
+            continue;
+        {
+            static int test = -1;               /* RECOMP_HF_REPLAY_TEST=1: clears only (control) */
+            if (test < 0) test = getenv("RECOMP_HF_REPLAY_TEST") != NULL;
+            if (test)
+                continue;
+        }
+        if (o->op == HF_VSH) {
+            int j = blend && s_hf_match && !o->is2d ? s_hf_match[i] : -1;
+            if (j >= 0)
+                vkr_hf_blend(s_vk, (const float *)(pa + pv[j].in), (const float (*)[4])(pa + pv[j].consts), t);
+            vkr_draw_vsh(s_vk, (const float *)(s_hf_arena + o->in), o->n, o->nin,
+                         (const uint32_t *)(s_hf_arena + o->prog), o->nins, o->hash,
+                         (const float (*)[4])(s_hf_arena + o->consts),
+                         (const uint32_t *)(s_hf_arena + o->idx), o->k, &o->st);
+            if (j >= 0)
+                vkr_hf_blend(s_vk, NULL, NULL, 0.0f);
+        }
+        else
+            vkr_draw(s_vk, (const VkrVertex *)(s_hf_arena + o->in), o->n,
+                     (const uint32_t *)(s_hf_arena + o->idx), o->k, &o->st);
+    }
+    s_hf_replaying = 0;
 }
 
 static int be_draw(const Nv2aTarget *t, uint32_t prim, const Nv2aVshOutput *v, uint32_t n)
@@ -2018,6 +2758,15 @@ static int be_draw(const Nv2aTarget *t, uint32_t prim, const Nv2aVshOutput *v, u
             scene_before_2d(v[0].pos[3], v[0].pos[2]);
         t2 = s_stats ? now_ms() : 0;
         vkr_draw(s_vk, (const VkrVertex *)v, n, idx, k, &st);
+        if (hf_rec_on() && !offscreen) {
+            HfOp *o = hf_op();
+            if (o) {
+                o->op = HF_CPU; o->t = *t; o->st = st; o->n = n; o->k = k;
+                o->in = hf_keep(v, (size_t)n * sizeof(VkrVertex));
+                o->idx = hf_keep(idx, (size_t)k * 4);
+                if (o->in == (size_t)-1 || o->idx == (size_t)-1) s_hf_nops--;
+            }
+        }
         if (s_stats) { s_t[3] += now_ms() - t2; s_n[0]++; }
         if (s_trace == 2)
             trace_black(prim, v, n, &st);
@@ -2159,10 +2908,50 @@ static int be_draw_vsh(const Nv2aTarget *t, uint32_t prim, const float *in, uint
             float z0 = 0.0f;
             progs_note(p->hash, vsh_first_w(in, p, &z0));
         }
+        {
+            /* High FPS (hifps.c, RECOMP_HF_MATCH): how this draw pairs up
+             * with the previous game frame's. Only computed when used: the
+             * 2D test runs the program for one vertex on the CPU. */
+            extern void ssx3_HfNoteDraw(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const float *,
+                                        const void *const[4], const float (*)[4], int);
+            static int match = -1;
+            if (match < 0) match = getenv("RECOMP_HF_MATCH") != NULL;
+            hf_is2d = (match || hf_rec_on()) && !offscreen ? draw_is_2d(in, p) : 0;
+            if (match)
+                ssx3_HfNoteDraw(p->hash, prim, n, k, p->nin, in, (const void *const *)st.tex, p->consts,
+                                offscreen ? 2 : hf_is2d ? 1 : 0);
+        }
         t2 = s_stats ? now_ms() : 0;
         if (!vkr_draw_vsh(s_vk, in, n, p->nin, &p->ins[0][0], p->nins, p->hash, p->consts,
                           idx, k, &st))
             return 0;
+        if (hf_rec_on() && !offscreen) {
+            HfOp *o = hf_op();
+            if (o) {
+                o->op = HF_VSH; o->t = *t; o->st = st; o->prim = prim; o->n = n;
+                o->nin = p->nin; o->nins = p->nins; o->hash = p->hash; o->k = k;
+                o->is2d = hf_is2d;
+                {
+                    /* the hifps.c key: program, primitive, counts, textures */
+                    const uint8_t *b;
+                    uint64_t h = 1469598103934665603ull;
+                    size_t q;
+                    uint32_t f[5] = { p->hash, prim, n, k, p->nin };
+                    b = (const uint8_t *)f;
+                    for (q = 0; q < sizeof f; q++) { h ^= b[q]; h *= 1099511628211ull; }
+                    b = (const uint8_t *)st.tex;
+                    for (q = 0; q < sizeof st.tex; q++) { h ^= b[q]; h *= 1099511628211ull; }
+                    o->key = h;
+                }
+                o->in = hf_keep(in, (size_t)n * (p->nin ? p->nin : 1) * 16);
+                o->prog = hf_keep(&p->ins[0][0], (size_t)p->nins * 32);
+                o->consts = hf_keep(p->consts, 192 * 16);
+                o->idx = hf_keep(idx, (size_t)k * 4);
+                if (o->in == (size_t)-1 || o->prog == (size_t)-1 || o->consts == (size_t)-1
+                    || o->idx == (size_t)-1)
+                    s_hf_nops--;
+            }
+        }
         if (s_stats) { s_t[3] += now_ms() - t2; s_n[0]++; }
     }
     s_dirty = 1;
@@ -2209,6 +2998,10 @@ static int be_clear(const Nv2aTarget *t, uint32_t flags, uint32_t argb, float de
         return 0;
     if (!offscreen)
         clearlog(t, flags, depth);
+    if (!offscreen && hf_rec_on()) {             /* high-FPS replay: recorded */
+        HfOp *o = hf_op();
+        if (o) { o->op = HF_CLEAR; o->t = *t; o->flags = flags; o->argb = argb; o->depth = depth; }
+    }
     c[0] = (float)((argb >> 16) & 0xFF) / 255.0f;
     c[1] = (float)((argb >> 8) & 0xFF) / 255.0f;
     c[2] = (float)(argb & 0xFF) / 255.0f;
@@ -2374,9 +3167,33 @@ static void be_flip(const Nv2aTarget *t)
 {
     FlipJob j;
     double tf;
+#if defined(__ANDROID__)
+    /* The window the presenter currently owns (resume, rotation, background)
+     * and the title's gamma ramp, for the swapchain present. */
+    {
+        int pw = 0, ph = 0;
+        void *win = xbox_FramebufferNativeWindow(&pw, &ph);
+        vkr_present_window(s_vk, win, (uint32_t)pw, (uint32_t)ph);
+        if (vkr_present_active(s_vk)) {
+            static unsigned last_gs = 0xFFFFFFFFu;
+            unsigned gs = xbox_FramebufferGammaSerial();
+            if (gs != last_gs) {
+                uint32_t lut[256];
+                xbox_FramebufferGammaTexels(lut);
+                vkr_present_gamma(s_vk, lut);
+                last_gs = gs;
+            }
+        }
+    }
+#endif
     if (s_hud_trace < 0)
         s_hud_trace = getenv("RECOMP_HUD_TRACE") ? atoi(getenv("RECOMP_HUD_TRACE")) : 0;
     hud_build_groups();                 /* this frame's elements, for the next */
+    if (ssx3_InGameMenuUp())
+        s_hud_menu_hold = HUD_MENU_HOLD;
+    else if (s_hud_menu_hold > 0)
+        s_hud_menu_hold--;
+    s_hud_frame_menu = s_hud_menu_hold > 0;
     s_spike_frame++;
     s_hud_order = 0;
     if (s_hud_trace_frame)
@@ -2440,14 +3257,70 @@ static void be_flip(const Nv2aTarget *t)
         extern void ssx3_PerfFlip(void);
         ssx3_PerfFlip();                /* [PERF] frame times (src/perf.c) */
     }
+    if (s_dyn.cfg.enabled) {
+        uint32_t h = ssx3_DynResFlip(&s_dyn, now_ms(), dynres_measurable());
+        if (h)
+            ssx3_LiveRender(5, (int)h); /* the new height: applied by live_apply below */
+    }
     tf = s_stats ? now_ms() : 0;
     progs_flip();
     scene_flip();
     s_draw_total = s_draw_no;
     s_draw_no = 0;
     j.shot = mbtest_flip();
+    {
+        /* The window's shared frame textures (Windows): made, or made again
+         * at a new size, before this frame is submitted into one of them. */
+        static int full_set;
+        uint32_t sw, sh;
+        uint8_t luid[8], dluid[8];
+        void *handles[20];
+        int nh;
+        if (!full_set) {
+            full_set = 1;
+            vkr_want_full(s_vk, getenv("RECOMP_RECORD") || getenv("RECOMP_MBLUR_TEST")
+                                || getenv("RECOMP_HF_CHECK"));
+        }
+        if (vkr_shared_wanted(s_vk, &sw, &sh, luid)
+            && (nh = xbox_FramebufferSharedMake(sw, sh, handles, dluid)) >= 4) {
+            extern int xbox_FramebufferSharedClaim(int i);
+            vkr_shared_import(s_vk, handles, nh, sw, sh, dluid);
+            /* High FPS only (20 textures): copy only into ones the window
+             * handed back. At 60 (4 textures) the keyed mutex's wait is the
+             * back-pressure: with claims every frame found all 4 queued at
+             * the window and fell back to a readback (5.7 FPS). */
+            if (hf_rec_on())
+                vkr_shared_claim_fn(s_vk, xbox_FramebufferSharedClaim);
+        }
+    }
+    {
+        extern void ssx3_HfFlip(void);          /* hifps.c: draw matching per game frame */
+        ssx3_HfFlip();
+    }
+    if (hf_rec_on())
+        vkr_hf_extra(s_vk, 0, 1);               /* the frame itself: no repeat copies */
     j.slot = vkr_flip_submit(s_vk);
+    j.extra = 0; j.last = 0;
+    j.hold = hf_rec_on() && s_hf_nops && s_hf_k > 1;
     j.frame = s_draw_frame++;
+    /* The vblank of the tick this frame was rendered for (pushed by the
+     * renderer's present, ssx3_overrides.c sub_001F3020): one per flip. One
+     * more than 100 ms behind the grid is from a stretch where presents and
+     * flips did not pair up: start over from now. */
+    j.vblank_ms = xbox_FrameVblankPop();
+    if (j.vblank_ms > 0.0 && xbox_VblankLastEdgeMs() - j.vblank_ms > 100.0) {
+        xbox_FrameVblankFlush();
+        j.vblank_ms = 0.0;
+    }
+    {
+        /* High frame rates (5d): the images between the previous game frame
+         * and this one go first, at k/K of a tick; this frame one tick
+         * later -- one frame of latency. */
+        double vbl = j.vblank_ms;
+        if (hf_rec_on() && s_hf_nops && vbl > 0.0)
+            j.vblank_ms = vbl + 1000.0 / 60.0;
+        s_hf_vbl = vbl;
+    }
     s_gl_ord = 0;
     if (s_stats) { s_t[4] += now_ms() - tf; s_n[2]++; }
     if (j.slot < 0)
@@ -2461,10 +3334,141 @@ static void be_flip(const Nv2aTarget *t)
     ssx3_JobsSubmitted++;
     pthread_cond_signal(&s_job_cond);
     pthread_mutex_unlock(&s_job_lock);
+    if (hf_rec_on() && s_hf_nops) {
+        /* The images between the previous game frame and this one: this
+         * frame replayed with its draws blended with the previous frame's
+         * at t = k/K (5c). */
+        int k;
+        hf_pair();
+        {
+            /* A camera cut (fly-over to the start, a reset, a camera
+             * switch): the camera the scene pass fits from the terrain each
+             * frame (s_cam) jumped more than 4 m or turned more than 25
+             * degrees since the previous frame -- then nothing is blended. */
+            static float pe[3], pf[3];
+            static int have;
+            int cut = 0, q;
+            if (s_cam.valid) {
+                float f[3], n = 0.0f, d = 0.0f, dot = 0.0f;
+                for (q = 0; q < 3; q++) { f[q] = (float)s_cam.m[3][q]; n += f[q] * f[q]; }
+                n = sqrtf(n);
+                for (q = 0; q < 3 && n > 0.0f; q++) f[q] /= n;
+                if (have) {
+                    for (q = 0; q < 3; q++) {
+                        float x = (float)s_cam.eye[q] - pe[q];
+                        d += x * x;
+                        dot += f[q] * pf[q];
+                    }
+                    cut = d > 400.0f * 400.0f || dot < 0.906f;
+                }
+                for (q = 0; q < 3; q++) { pe[q] = (float)s_cam.eye[q]; pf[q] = f[q]; }
+                have = 1;
+            }
+            if (cut && s_hf_match) {
+                int q2;
+                for (q2 = 0; q2 < s_hf_nops; q2++) s_hf_match[q2] = -1;
+                if (getenv("RECOMP_FPS_STATS"))
+                    fprintf(stderr, "[HFPS] camera cut: not blended\n");
+                if (getenv("RECOMP_HF_DUMP_CUT") && !s_hf_cut_dump) s_hf_cut_dump = 1;
+            }
+        }
+        {
+        /* The images' times inside the tick (item 7): a grid at the target
+         * rate -- the display's own refreshes when it runs at that rate
+         * (#25's grid: 144 Hz gets 2-3 per tick, each on a refresh), else a
+         * grid anchored on the tick (120/240: k/K); unlimited (0): as many
+         * as the replays' measured cost fits in 8 ms, evenly. */
+        extern int xbox_VblankDisplayGrid(double *period_ms, double *anchor_ms);
+        static double cost_ms = 2.5;
+        static int target = -1;
+        double T = 1000.0 / 60.0, P, anchor = s_hf_vbl > 0.0 ? s_hf_vbl : now_ms(), dp, da, e;
+        float ts[4];
+        int nt = 0, n_on_frame = 1;
+        if (target < 0) {
+            const char *f = getenv("RECOMP_FPS");
+            target = f && *f ? atoi(f) : 60;
+        }
+        if (target <= 0) {
+            int n = (int)(8.0 / (cost_ms > 0.5 ? cost_ms : 0.5)) + 1;
+            if (n < 2) n = 2;
+            if (n > 4) n = 4;
+            P = T / n;
+        } else {
+            /* one grid for the whole session (not restarted every tick: a
+             * 144 Hz grid has 2 or 3 points in a 60 Hz tick, 2.4 on average) */
+            static double grid0;
+            P = 1000.0 / target;
+            if (target % 60 == 0) {
+                /* 120/180/240: k/K of every tick, anchored on the tick (a
+                 * session-wide grid drifts against the ticks' jitter and
+                 * would now and then miss the frame's own point) */
+            } else if (xbox_VblankDisplayGrid(&dp, &da) && fabs(dp - P) < P * 0.01) {
+                P = dp;
+                anchor = da;
+            } else {
+                if (grid0 <= 0.0) grid0 = anchor;
+                anchor = grid0;
+            }
+        }
+        {
+            /* the grid's points in (tick, tick + T]: one image each -- the
+             * game frame itself at a point on its own time (t = 1), an image
+             * blended between the frames at the others; a game frame with no
+             * point on its time is not shown (144 Hz: most of them) */
+            double v0 = s_hf_vbl > 0.0 ? s_hf_vbl : anchor;
+            e = anchor + ceil((v0 + 0.5 - anchor) / P) * P;
+            for (; e < v0 + T + 0.5 && nt < 4; e += P)
+                ts[nt++] = (float)((e - v0) / T);
+            n_on_frame = nt && ts[nt - 1] > 0.97f;
+            if (n_on_frame) nt--;                    /* that point is the frame itself */
+        }
+        for (k = 0; k < nt; k++) {
+            FlipJob x = j;
+            double r0 = now_ms(), r1;
+            hf_replay(ts[k]);
+            r1 = now_ms();
+            vkr_hf_extra(s_vk, 1, 1);
+            x.slot = vkr_flip_submit(s_vk);
+            vkr_hf_extra(s_vk, 0, 1);
+            cost_ms = cost_ms * 0.9 + (r1 - r0) * 0.1;
+            {   /* RECOMP_FPS_STATS: where the time goes ([HFTIME] per second) */
+                static double rep_ms, sub_ms, t0;
+                static int nrep;
+                rep_ms += r1 - r0; sub_ms += now_ms() - r1; nrep++;
+                if (now_ms() - t0 >= 1000.0) {
+                    if (getenv("RECOMP_FPS_STATS"))
+                        fprintf(stderr, "[HFTIME] %d replays: replay %.2f ms, extra submit %.2f ms each\n",
+                                nrep, nrep ? rep_ms / nrep : 0.0, nrep ? sub_ms / nrep : 0.0);
+                    rep_ms = sub_ms = 0; nrep = 0; t0 = now_ms();
+                }
+            }
+            if (x.slot < 0)
+                break;
+            x.extra = k + 1;
+            x.last = k == nt - 1;
+            x.hold = x.last ? (n_on_frame ? 1 : 2) : 0;    /* on the last: what the held frame does */
+            x.vblank_ms = s_hf_vbl > 0.0 ? s_hf_vbl + T * ts[k] : 0.0;
+            pthread_mutex_lock(&s_job_lock);
+            while (s_job_n >= 4) {               /* the queue holds 4: wait for the flip thread */
+                pthread_mutex_unlock(&s_job_lock);
+                Sleep(0);
+                pthread_mutex_lock(&s_job_lock);
+            }
+            s_jobs[(s_job_head + s_job_n) % 4] = x;
+            s_job_n++;
+            pthread_cond_signal(&s_job_cond);
+            pthread_mutex_unlock(&s_job_lock);
+        }
+        }
+    }
+    s_hf_cur ^= 1;                              /* this frame becomes "the previous" */
+    s_hf_nops = 0;
+    s_hf_used = 0;
     s_dirty = 0;
     s_cam.valid = 0;
     s_scene_sent = s_scene_ran = 0;
     follow_window();
+    live_apply();
 }
 
 static const Nv2aExecBackend s_backend = {be_draw, be_clear, be_flip, be_draw_vsh};
@@ -2475,10 +3479,14 @@ int vkr_backend_install(void)
     s_vk = vkr_create();
     if (!s_vk)
         return 0;
+    dynres_init();
     if (pthread_create(&th, NULL, flip_thread, NULL) != 0)
         return 0;
     pthread_detach(th);
     nv2a_exec_set_backend(&s_backend);
     fprintf(stderr, "[VKR] backend installed\n");
+#if defined(__ANDROID__)
+    vk_present_boot();
+#endif
     return 1;
 }

@@ -23,11 +23,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <android/log.h>
+#include "thread_tune.h"
+#include "../gpu_profile.h"
 
 extern int ssx3_main(int argc, char **argv);        /* src/main.c, -Dmain=ssx3_main */
 extern void xbox_FramebufferWindowRunHere(void);    /* toolkit: fb_present_sdl.c */
 extern void ssx3_SettingsLoad(void);                /* src/settings.c */
 extern void ssx3_SettingsPageInstall(void);        /* src/settings_page.c */
+extern void ssx3_log_pump_line(const char *line);   /* src/log.c: grade, filter, write */
 
 static int    s_argc;
 static char **s_argv;
@@ -49,12 +52,32 @@ static void *log_reader(void *unused)
         for (ssize_t i = 0; i < r; i++) {
             if (buf[i] == '\n' || n >= sizeof line - 1) {
                 line[n] = 0;
-                __android_log_write(ANDROID_LOG_INFO, "SSX3", line);
+                ssx3_log_pump_line(line);
                 n = 0;
             } else if (buf[i] != '\r') {
                 line[n++] = buf[i];
             }
         }
+    }
+    return NULL;
+}
+
+/* SDL takes fd 1/2 for its own logcat pipe during SDL_Init, which is why every
+ * line the port and the toolkit printed after the first second or two vanished:
+ * logcat only showed them as SDL/APP, truncated, and stderr.log stopped where
+ * SDL started. Point them back at the port's pipe whenever they have moved. */
+static void *log_keep(void *unused)
+{
+    struct stat ours, now;
+    (void)unused;
+    if (fstat(s_log_fd[0], &ours) != 0)
+        return NULL;
+    for (;;) {
+        if (stat("/proc/self/fd/2", &now) != 0 || now.st_ino != ours.st_ino) {
+            dup2(s_log_fd[1], STDOUT_FILENO);
+            dup2(s_log_fd[1], STDERR_FILENO);
+        }
+        usleep(500 * 1000);
     }
     return NULL;
 }
@@ -70,6 +93,8 @@ static void log_to_logcat(void)
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IOLBF, 0);
     if (pthread_create(&t, NULL, log_reader, NULL) == 0)
+        pthread_detach(t);
+    if (pthread_create(&t, NULL, log_keep, NULL) == 0)
         pthread_detach(t);
 }
 
@@ -100,13 +125,13 @@ static void setenv_def(const char *k, const char *v)
 /* Optional knobs without a rebuild: <root>/recomp.cfg, one KEY=VALUE per line,
  * '#' starts a comment. Real environment variables win, and the values are
  * applied before the port reads them (they are read from ssx3_main onwards). */
-static void load_env_file(const char *root)
+static void load_env_file_named(const char *root, const char *name)
 {
     char path[1200], line[512];
     FILE *f;
     int n = 0;
 
-    snprintf(path, sizeof path, "%s/recomp.cfg", root);
+    snprintf(path, sizeof path, "%s/%s", root, name);
     f = fopen(path, "r");
     if (!f)
         return;
@@ -130,12 +155,27 @@ static void load_env_file(const char *root)
             *--end = 0;
         if (!*p)
             continue;
-        setenv(p, val, 0);
+        /* Files are applied in order and the later one wins: recomp.cfg is what
+         * the launcher wrote and exported, env.cfg is the operator override and
+         * gpu.cfg is what a failed run recorded. Without overwrite the exports
+         * silently beat every file, and a knob set in a file does nothing. */
+        setenv(p, val, 1);
         n++;
     }
     fclose(f);
     if (n)
         fprintf(stderr, "[ANDROID] %d setting(s) from %s\n", n, path);
+}
+
+/* recomp.cfg is rewritten by the settings screen, so experiments live in
+ * env.cfg beside it, which nothing else writes. Android 11 refuses adb a write
+ * into the app's own directory, so a copy in Download is read as well. */
+static void load_env_file(const char *root)
+{
+    load_env_file_named(root, "recomp.cfg");
+    load_env_file_named(root, "env.cfg");
+    load_env_file_named(root, "gpu.cfg");
+    load_env_file_named("/sdcard/Download", "ssx3-env.cfg");
 }
 
 /* stdout/stderr go through a pipe that a thread copies into logcat, so a
@@ -150,6 +190,7 @@ static void log_drain(void)
 static void *game_thread(void *arg)
 {
     (void)arg;
+    ssx3_TuneThread("game", 1);
     int rc = ssx3_main(s_argc, s_argv);
     fprintf(stderr, "[ANDROID] game returned %d\n", rc);
     log_drain();
@@ -167,8 +208,6 @@ int main(int argc, char **argv)
 
     s_argc = argc;
     s_argv = argv;
-
-    log_to_logcat();
 
     if (ext && *ext)
         snprintf(root, sizeof root, "%s/ssx3", ext);
@@ -213,7 +252,32 @@ int main(int argc, char **argv)
     }
     setenv("TMPDIR", root, 1);
 
+    gpu_profile_set_conf_dir(root);
     load_env_file(root);
+    /* The port writes its own log file: stderr is a pipe nobody drains on
+     * Android, and a run that fills it stops where it stands. The crash report
+     * and the trace files are written beside it. */
+    {
+        char elog[1200];
+
+        snprintf(elog, sizeof elog, "%s/stderr.log", root);
+        setenv_def("RECOMP_STDERR_LOG", elog);
+    }
+    {
+        const char *sl = getenv("RECOMP_STDERR_LOG");
+        if (sl && *sl) {
+            /* Truncate here and nowhere else: log.c opens the file once, in
+             * append mode, and is the only writer. A second handle in this file
+             * would write over it from a different offset. */
+            FILE *f = fopen(sl, "w");
+            if (f)
+                fclose(f);
+        }
+    }
+    /* The pump starts after the file exists and is empty: log.c opens it in
+     * append mode on the first line, and a truncate behind that handle writes
+     * into the hole instead of the file. */
+    log_to_logcat();
     ssx3_SettingsLoad();
 
     /* Display: the window is the phone's screen; render internally at a
@@ -226,6 +290,29 @@ int main(int argc, char **argv)
     setenv_def("RECOMP_FB_WINDOW", "1");
     setenv_def("RECOMP_HUD_EDGES", "1");
     setenv_def("RECOMP_HDTEX", "hd-textures");
+    /* Four device buffers emptied 3,459 times in 190 s at the title screen on
+     * an S24; 85 ms of queue never did. The depth is a time because the HAL,
+     * not the port, decides how big a buffer is. The servo holds the queue
+     * where the marks put it instead of letting it creep into the low mark:
+     * it corrects about 200 ppm between the emulated clock and the device's. */
+    setenv_def("RECOMP_AUDIO_QUEUE_MS", "85");
+    setenv_def("RECOMP_AUDIO_RESAMPLE", "1");
+#ifdef SSX3_AUDIO_DIAG
+    {
+        /* Diagnostic pre-release: every launch keeps the first 40 s of the
+         * mixer and of what the device queue is handed, and counts the
+         * device's dry spells. One ordinary race is the whole report. */
+        char mix[1200], out[1200];
+        snprintf(mix, sizeof mix, "%s/audio_mix.wav", root);
+        snprintf(out, sizeof out, "%s/audio_out.wav", root);
+        setenv_def("RECOMP_AUDIO_WAV", mix);
+        setenv_def("RECOMP_AUDIO_WAV_SECS", "40");
+        setenv_def("RECOMP_AUDIO_WAV_OUT", out);
+        setenv_def("RECOMP_AUDIO_HOST", "1");
+        fprintf(stderr, "[ANDROID] audio diagnostics: %s, %s (40 s each), starvation log on\n",
+                mix, out);
+    }
+#endif
 
     fprintf(stderr, "[ANDROID] root=%s\n", root);
     {

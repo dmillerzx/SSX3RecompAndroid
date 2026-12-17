@@ -34,6 +34,8 @@ src/recomp/gen/
 
 # Game files (user must provide their own legally-owned copies)
 game/
+# Asset mods are the player's own (docs/MODS.md)
+/mods/
 *.xbe
 *.iso
 *.xiso
@@ -79,6 +81,9 @@ disk/
 build-linux/
 /game
 build-linux-abi/
+build-portable/
+build-portable-spv/
+build-portable.cmake.log
 build-vk/
 build-linux/
 tk/
@@ -94,7 +99,7 @@ disk
 build-web/
 
 # Android builds
-build-android/
+build-android*/
 build-android-x64/
 
 # Runtime junk: the game writes its partition images into the working tree,
@@ -110,3 +115,15 @@ pad.txt
 # host-side menu render output (tools/menu_render.bat)
 tests/out/
 build-android-018/
+
+# pipeline cache a run writes beside recomp.cfg (src/vk/vkr.c)
+vkr_pipe_*.bin
+vkr_report.txt
+build-vk/
+build-vk-arm64/
+
+# Python bytecode from the tools and their tests
+__pycache__/
+
+# git worktrees of parallel sessions
+.worktrees/

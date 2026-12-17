@@ -17,9 +17,18 @@ speed (no GPU path), an intermittent black shadow wedge in races, the
 pink-lit start area. Details under "Known open items" below; the toolkit
 changes are all in `patches/xboxrecomp-local.patch` (base v0.18.0; the Android
 layer is branch `android-port-018` in `../xboxrecomp-018`, and the patch is
-`git -C ../xboxrecomp-018 diff 37b61d5 -- . ':!tests/iso_image'`). v0.18.0 builds
-and installs, but the guest faults at boot before the first frame; 0.1.15d (base
-193e299) is the last build that runs.
+`git -C ../xboxrecomp-018 diff 37b61d5 -- . ':!tests/iso_image'`).
+
+Upstream v0.2.10 builds, installs and starts on the S24 (settings, asset mods,
+the Vulkan device probe and the framebuffer window all run), and the guest then
+faults before the first frame at Xbox VA 0xFD001804, a read of the NV2A register
+page -- the same fault the v0.18.0 base died on, so the sync is at that parity and
+not worse. The kernel PE header page (0x80010000 + the memory offset) used to fault
+first, because a PROT_NONE placeholder from the window reservation sat on it and
+MAP_FIXED_NOREPLACE refused to put a mapping on top; the toolkit now takes the page
+over with MAP_FIXED. Next: the NV2A read trap on POSIX, which only the Win32 VEH
+has. 0.1.15e (the v0.18.0 renderer under the redesigned launcher) is the build that
+runs.
 
 **Vulkan renderer (2026-10-14, the default; `RECOMP_GPU=sw` = software):** replaces the software
 rasteriser with `src/vk/` (from the `linux` branch, docs/VULKAN.html, Linux
@@ -56,7 +65,7 @@ line to its progress log.
 
 ```
 <parent>/                      ~/Code/Xbox on the original machine
-  xboxrecomp/                  toolkit clone: v0.18.0 + patches/xboxrecomp-local.patch
+  xboxrecomp/                  toolkit submodule: branch android-port-018 (base v0.18.0)
   ssx3-recomp/                 this repo
   SSX3/                        the rip: default.xbe + data/ (NOT in git; default_analysis.json is written here)
 C:\Code\Xbox\{xboxrecomp,ssx3-recomp}   Windows build copy; game data in ssx3-recomp\game\
@@ -69,6 +78,7 @@ In this repo:
 | `src/main.c` | Host entry (from the template). Fills in SSX 3's entry point, registers the D3D fence mirror, sets the runtime env defaults SSX 3 needs (see below), starts the thread dumper. |
 | `src/ssx3_overrides.c` | Hand-written replacements for generated functions (`--exclude-manual` skips their bodies) + bring-up tracing wrappers. |
 | `src/recomp_manual.c` | Template file; `recomp_lookup_manual` routes indirect calls to `ssx3_lookup_trace`. Do not use its `extern uint32_t g_eax` — see gotchas. |
+| `src/settings_menu.c` | In-game settings menu (F1 / Back+Start, 2026-12-06): the launcher's runtime-changeable settings on a toolkit overlay (`xbox_FramebufferMenu`). Render settings go through `ssx3_LiveRender` (vkr_backend.c) and are applied at the next flip (`vkr_live_*` in vkr.c; resolution/MSAA/motion blur/CRT rebuild the target). Game input is blocked while open (toolkit `xbox_InputSetBlocked`; pad injects still pass) and a running race is paused with an injected Start. "Save as launcher defaults" writes `launcher.ini` next to the exe. Shadow quality (offscreen targets keyed by size) and audio output are next-start only. Test: `live.ps1 key -Key 0x70` opens it; scripted runs need `RECOMP_KEYBOARD=1` for keys to reach the game. |
 | `src/thread_dump.c` | `RECOMP_THREAD_DUMP_SECS=N`: native stack + guest registers of every thread. |
 | `src/settings.c`, `src/in_game_menu.c` | The in-game options screen: the row table, `ssx3.cfg`, and the drawing/input for the screen itself. The presenter draws it through the hooks in the toolkit's `src/video/ui_overlay.h`; `tools/menu_shot.ps1` drives it on Windows, `tools/menu_render.bat` renders it on the host (Android branch included). |
 | `tools/build.bat` | MSVC + Ninja release build (Windows), `[jobs]` arg, default 16. |
@@ -81,7 +91,7 @@ In this repo:
 | `scripts/regen.sh` | Re-run the pipeline: analysis, `decomp/` split, `src/recomp/gen/` lift. |
 | `scripts/sync-windows.sh` | rsync to `/mnt/c/Code/Xbox` (`--game` copies the rip once). |
 | `analysis/ghidra_names.json` | 143 FidDb CRT/XDK names from Ghidra 12.1.4, so regen needs no Ghidra. |
-| `patches/xboxrecomp-local.patch` | Toolkit fixes made during bring-up (upstream candidates). |
+| `third_party/xboxrecomp` | The toolkit submodule (fork of sp00nznet/xboxrecomp, branch `android-port-018`). |
 | `docs/screenshots/` | Progress screenshots (LFS). |
 
 Not in git (regenerate with `scripts/regen.sh`): `src/recomp/gen/` (77 files,
@@ -105,8 +115,9 @@ fine from a `/mnt/c` cwd. Run from the project root — the exe opens
 
 ## Iteration loop
 
-1. Edit in WSL (`src/`, or the toolkit — then refresh the patch:
-   `git -C ../xboxrecomp diff > patches/xboxrecomp-local.patch`).
+1. Edit in WSL (`src/`, or the toolkit submodule — commit there, then bump the
+   submodule pointer here: `git -C third_party/xboxrecomp commit -a`,
+   `git add third_party/xboxrecomp`).
 2. Added/removed an override in `src/ssx3_overrides.c`? `scripts/regen.sh lift`
    (recomp_funcs.h stays the same since 2026-10-16, so only the file holding the function recompiles). Otherwise no regen.
 3. `scripts/sync-windows.sh` then `tools\build.bat` (seconds when only
@@ -1064,6 +1075,18 @@ All env defaults are set in `src/main.c` only when unset, so a run can override 
   tools\package.ps1 -> dist\SSX3-recomp(.zip): both exes, LICENSE, keys
   example, docs/PLAYER-README.txt. Probes: work\probe\launcher_shot.ps1
   (PrintWindow capture, -Play posts the Play button), launcher_play.ps1.
+- RECOMPLAUNCHER (2026-12-12, issue #43): `recomplauncher.json` (repo root,
+  copied to the top of the release zip by tools\package.ps1; schema
+  https://recomplauncher.com/schema/recomplauncher.json, guide
+  https://recomplauncher.com/sdk) lets RecompLauncher set the game up from
+  the player's folder (default.xbe + data\) and start ssx3_recomp.exe
+  directly: RECOMP_GAME_DIR = the player's folder, RECOMP_SAVE_DIR /
+  RECOMP_SYSTEM_DIR under {data} (= <install>\recompdata, also passed as
+  RECOMPLAUNCHER_DATA, where main.c then puts logs\), keys.ini and mods\
+  from the install. Its settings are the launcher's, passed as
+  `RECOMP_<NAME>=<value>` arguments (main.c args_to_env). launcher.exe skips
+  its update check when RECOMPLAUNCHER is set. Keep the file's settings in
+  step with launcher.c when one is added or renamed.
 - CONTROL REMAPPING (2026-12-02): launcher Controls... window (launcher.c
   controls_*: click a box, press a key or a controller button / trigger /
   stick direction; click again = unbound) writes keys.ini next to the game.
@@ -1072,6 +1095,89 @@ All env defaults are set in `src/main.c` only when unset, so a run can override 
   pad_apply() from 0..32767 raw values (shared by the XInput and SDL
   backends); keys may be none. Probes: work\probe\controls_shot.ps1 (drives
   the window), keystest.ps1 (game reads it: Space as A on the main menu).
+- TEST RIDES AND THE END-TO-END TEST (2026-12-11): races for testing are
+  ridden by the autopilot (RECOMP_AUTOPILOT=1) with the race's own Unlimited
+  boost rule (autonav `rules=down+down+down+down+right+up+up+up` on My Rules,
+  screen 20; the cursor skips greyed rows, so count only enabled ones) --
+  Snow Jam in ~186 s. The end-to-end test is Conquer the Mountain's All Peak
+  Race (Peak 3 summit -> bottom of Metro-City, 25:00 rival challenge):
+  `tools\allpeak.ps1` drives it with autonav `keys:` (steps: buttons, w<ms>,
+  `ingame`, `autopilot`) on the save fixture work\saves\allpeak (owner's
+  save; CTM progress is per rider: Elise has it). Route: main menu down 1 ->
+  rider (rights from Zoe) -> free ride -> Start -> MCOMM Transport -> peak
+  list (Peak 3/2/1/All Mountain, cursor on All Mountain, WRAPS: 3 ups) ->
+  Race -> All Peak Race (down 2) -> "Transport now?" Yes -> fly-over (A) ->
+  rival briefing (A) -> race; autopilot on only then (in free ride it holds
+  the pad and Start does not open MCOMM). MCOMM screens drop presses during
+  their slide-in: wait >= 1 s per press.
+  Tried and not workable as is: player 1 on the game's own rider AI. Riders
+  are class "Player" (vtable 0x00282B08, ctor sub_0001CCE0, made by the rider
+  manager's sub_000139C0 for [0x00367F7C] humans, controller slot at +0xE70,
+  manager +0x40 + i*4) or "ComputerRider" (0x00282520, sub_00019E80, made by
+  sub_00013C60 for the rest up to [0x00367F84]); with the human count read
+  as 0 every slot is a computer rider, but the race then calls through null
+  pointers (the player object at manager +0x40) and shows a black loading
+  screen. SOLVED differently (2026-12-12, branch ai-rider): see "AI RIDER"
+  below. (sub_00018C20 is a path-fork scorer, not a decision decoder.) 0x003680DC is the replay
+  viewer's flag (holding it opens the race in the replay viewer).
+- AI RIDER (2026-12-12, branch ai-rider; docs/AI-RIDER.md = work queue +
+  log, docs/ai-rider-notes.md = the static decode): RECOMP_AI_PILOT=1 rides
+  player 1 on the game's own computer-rider AI. Every rider's controls for a
+  frame are an 8-byte record filled by its derived class's GetInput (vtable
+  slot 0 of the derived part: Player sub_0001C430 from the pad,
+  ComputerRider sub_0001A330 from the AI) and applied by the same per-state
+  code. src/ai_rider.c keeps a "shadow" ComputerRider in guest memory (the
+  AI's own fields this+0xE70..0xFB3; vbptr this+0x28 -> a vbtable aimed at
+  player 1's rider base) and, after the Player's GetInput, overwrites the
+  record with the AI's; off after the finish (the replay uses the same
+  path). Snow Jam: 3rd, 3:18.92, tricks + boost + jumps as the AI does
+  them. RECOMP_AI_TRACE=1 logs every rider's record ([AIREC]); [AIPILOT]
+  "event done" sums states, boost, jumps, tricks, resets per event.
+  Path forks: the fork chooser sub_35B30 scores branches only for riders
+  that are not human (base vfunc 0x20 = sub_118D0: byte base+0x844 == 0) and
+  the Player's scorer (sub_11760) is a flat 0.0, so a human always takes the
+  default branch; while the pilot rides, that call answers "not human" for
+  player 1 (return address 0x35CFD) and sub_11760 runs the AI's sub_18C20 on
+  the shadow (ecx = shadow+0xFD0). Results: docs/AI-RIDER.md log.
+  All Peak Race (docs/ai-path-notes.md): AI path sets stream per world
+  section (chunk type 0x0E, sub_12B30, one set active at a time; peak runs
+  = the backcountry sets ABC1/DBC2/EBC3); the race alternates backcountry
+  and race-course sets, and no AI ever rides from a course's finish into
+  the next, so the finish lanes are dead ends inside the fenced funnel (the
+  fences DO collide) and sub_35B30 only weighs the 6 nearest paths. Fixed
+  for the pilot (src/ai_rider.c): dead-end continuation over all paths
+  aimed at the race route (track path base+0xA74, 60 m ahead), no
+  start-grid snap at a new section, and RECOMP_AI_PILOT_CATCHUP=1.3
+  (rubber-band speed scale base+0x36C) in allpeak.ps1 -- it FINISHES in
+  ~22:15 of the 25:00.
+- HIGH FPS (2026-12-12, branch high-fps; docs/HIGH-FPS.md = work queue +
+  log): RECOMP_FPS=120|144|165|240|0 (launcher "Frame rate", F1 menu next
+  start; default 60). The game is fixed-step (frame timer sub_001AE030 = one
+  1/60 s update; RECOMP_HF_TIMER_DIV=2 doubles its speed), so extra images
+  are RENDERED, not simulated: vkr_backend.c records each game frame's
+  main-target draws (HfOp arenas, two frames), pairs them with the previous
+  frame's (key = program hash, primitive, counts, textures; nearest
+  instance; 3D transforms ride in vertex attributes a2..a5) and replays the
+  frame per image with xbox_vsh.vert mixing previous/current inputs and
+  constants by hf_t (push constants 84..96). 2D draws (HUD digits) and
+  unmatched draws (particles, trails) come from frame N unblended;
+  offscreen/shadow-map draws are not replayed. Cuts: per-draw jump > 0.5,
+  or the camera fitted from the terrain program (s_cam) moving > 4 m /
+  turning > 25 deg -> no blend. Images go to the window only through the
+  shared textures (20 with high FPS; presenter claim flags; releases go
+  through the presenter queue -- touching the keyed mutex from the flip
+  thread crashed nvwgf2umx.dll), each stamped on a grid at the target rate
+  (k/K of the tick for multiples of 60, a session grid or the display's own
+  refresh grid xbox_VblankDisplayGrid for 144/165; unlimited = as many as
+  the measured replay cost fits in 8 ms); the game frame is published after
+  its tick's images (one frame of latency). Off at 480p (no shared
+  textures). CPU-bound: ~2.7 ms per replay on the 3900X (240 -> ~220).
+  Test: tools\hifps_test.ps1 -Target N [-Seconds S | -Full] [-Env @{}]
+  (Snow Jam on the AI pilot; game updates/s must stay 60, presented/s,
+  audio samples/s + underruns); RECOMP_HF_CHECK=1 + RECOMP_HF_DUMP=<f>[,f..]
+  write prev/between/next PPMs to work\hifps; RECOMP_HF_MATCH,
+  RECOMP_HF_JUMPLOG, RECOMP_HF_BLEND=0, RECOMP_HF_LEAD. A scripted 60 run
+  at 5.7 FPS with vsync on = the test monitor asleep (RECOMP_VSYNC=0).
 - BOOST CHEAT AND AUTOPILOT (2026-11-09): the game's own boost cheat (code
   detector at rider object +0xDA0, matcher sub_0013FC40, table 0x00329070
   = 5,1,0,4,1,0,3,1,0 boosts before each jump; update sub_0013FD20, wrapped:
@@ -1147,6 +1253,34 @@ All env defaults are set in `src/main.c` only when unset, so a run can override 
   outlier triangles), RECOMP_DRAWLOG=<a>-<b> (every CPU-path draw; slows the
   game enough to change what it draws). work\probe\hudrun.ps1 -Extra
   'K=V;K=V' -Ws 0 runs the freestyle event with extra settings.
+- FPS DROPS (2026-10-26, owner: drops into the 40s on a Ryzen 7 9800X3D +
+  RTX 5090 at 4K; reproduced on the dev PC, Ryzen 9 3900X + RTX 2080 Ti,
+  under background CPU load). bench 60-90 s Snow Jam, 1440p: 54.6-58.5 FPS
+  average, worst frames 52-86 ms; 4K: 59.6 FPS, worst 67 ms. NOT the GPU:
+  RECOMP_VKR_GPUPROF shows 2.8-3.6 ms per frame at 1440p, 6.3-7.3 ms at 4K.
+  Not the frame timer either: it fires 60/s (14-19 ms) while only 47-49
+  frames/s are drawn in the slow seconds. RECOMP_SLOW_STACKS=30 (90 s,
+  slowstacks.py): the main thread waits on the emulated GPU in every slow
+  frame -- 28x D3D's kickoff spin (sub_00234A10, PFB flush bit 0x100410),
+  12x BlockOnTime (sub_00234BE0) -- and in 23 of them the executor is IDLE.
+  Two host threads that answer the title's register handshakes poll with
+  Sleep(1) and are sometimes not woken for 15-30 ms (a scheduler quantum or
+  two), while the title spins waiting on them:
+  (1) nv2a_intr_thread (xbox_memory_layout.c) emulates the write-1-to-clear
+  of the vblank interrupt; D3D's vblank DPC sub_0023B490 spins at
+  0x0023B540 until PMC_INTR bit 24 drops -- on the timer thread, holding the
+  guest CPU: 17 holds of 26-29 ms in 90 s ([HOLDSTACK] held26ms ...
+  sub_0023B490 < sub_0023BC60 < kernel_run_dpc < kernel_timer_thread). The
+  game cannot run during them.
+  (2) nv2a_reg_ack_thread clears the PFB flush bit, spinning for 2 ms after
+  a kickoff and then Sleep(1)-polling: the first kickoff after a quiet spell
+  waits for its wake-up.
+  Also seen, less often: CPU DXT decode / texture creation on the executor
+  (nv2a_exec_tex_decode, vkr_tex_create_ex) for textures seen the first
+  time, a pipeline compile, and log writes (fprintf on the timer thread held
+  the guest CPU 661 ms once, in diag mode). Fix plan: the DPC's spin and
+  the ack threads' wake-ups (priority + no Sleep(1) polling); then
+  re-measure; textures if they still show.
 - Untranslated instructions reached (no-ops): `wbinvd`, `out`/`in`, `ldmxcsr`.
 - Upstream candidates: the toolkit fixes in `patches/`; `tools.split`
   ignoring applied names (docs/DECOMP.md says otherwise); template

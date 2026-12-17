@@ -57,6 +57,9 @@ public final class Settings {
     private static final String[] ON_OFF = {"Off", "On"};
     private static final String[] OFF_ON = {"Off", "On"};
 
+    /** The section for knobs a player is not expected to touch. */
+    public static final String ADVANCED = "Advanced";
+
     private static Opt toggle(String group, String title, String summary, String key,
                               String env, boolean onByDefault) {
         return new Opt(group, title, summary, key, env, ON_OFF, new String[] {"0", "1"},
@@ -83,6 +86,9 @@ public final class Settings {
                 "res", "RECOMP_RES",
                 new String[] {"Panel", "720p", "Original (480)"},
                 new String[] {"auto", "720", "480"}, 0));
+        ALL.add(toggle("Display", "Dynamic resolution",
+                "Lowers the render resolution when the frame rate drops, raises it back when it holds",
+                "dyn_res", "RECOMP_DYN_RES", false));
 
         /* Graphics */
         ALL.add(new Opt("Graphics", "Anti-aliasing", "MSAA smooths edges, costs fill rate",
@@ -91,7 +97,7 @@ public final class Settings {
         ALL.add(new Opt("Graphics", "Anisotropic filtering", "Keeps the snow sharp at a distance",
                 "aniso", "RECOMP_ANISO",
                 new String[] {"Trilinear", "4x", "8x", "16x"},
-                new String[] {"0", "4", "8", "16"}, 1));
+                new String[] {"0", "4", "8", "16"}, 0));
         ALL.add(new Opt("Graphics", "Draw distance", "How far the mountain is drawn",
                 "drawdist", "RECOMP_DRAW_DIST",
                 new String[] {"Original", "Far", "Maximum"}, new String[] {"1", "1.5", "2"}, 0));
@@ -121,11 +127,34 @@ public final class Settings {
         ALL.add(toggle("Game", "Money cheat", "Unlocks the lodges' money cheat",
                 "money", "RECOMP_MONEY_CHEAT", false));
 
+        /* Controls */
+        ALL.add(new Opt("Controls", "On-screen controls",
+                "Auto hides the pad once a controller is used; a touch brings it back",
+                "touch_pad", "RECOMP_TOUCH_PAD",
+                new String[] {"Auto", "On", "Off"}, new String[] {"auto", "1", "0"}, 0));
+
         /* Advanced */
-        ALL.add(new Opt("Advanced", "Log level", "How much the log records",
+        ALL.add(new Opt(ADVANCED, "Log level", "How much the log records",
                 "log_level", "RECOMP_LOG_LEVEL",
                 new String[] {"Errors only", "Warnings", "Normal", "Detailed", "Everything"},
                 new String[] {"error", "warn", "info", "debug", "trace"}, 2));
+        /* Auto is a rule, not a guess: Adreno 5xx keeps the software
+         * rasteriser because its compiler cannot build the combiner shader,
+         * and a driver that fails here is recorded in gpu.cfg. Vulkan forces
+         * the GPU path for a device the rule does not know about. */
+        ALL.add(new Opt(ADVANCED, "Renderer", "Auto picks per GPU; Vulkan forces the GPU path",
+                "gpu", "RECOMP_GPU",
+                new String[] {"Auto", "Vulkan", "Software"},
+                new String[] {"auto", "vk", "sw"}, 0));
+        /* A custom Vulkan driver: the phone's own, or the bundled Mesa Turnip
+         * (Adreno 6xx-8xx only, and Android 11+: the .so needs call_once,
+         * which bionic only exports from API 30; Turnip has no device for
+         * other GPUs, and adrenotools refuses /sdcard; see GpuDrivers.java).
+         * System is the default. Takes effect the next time the game starts. */
+        ALL.add(new Opt(ADVANCED, "GPU driver",
+                "Vulkan driver: the phone's own, or the bundled Turnip (Adreno 6xx-8xx, Android 11+)",
+                "vk_driver", "RECOMP_VK_DRIVER",
+                new String[] {"System", "Turnip"}, new String[] {"system", "turnip"}, 0));
     }
 
     private static final String PREFS = "settings";
@@ -206,18 +235,38 @@ public final class Settings {
                     + "# this before it starts; edits made here survive until the\n"
                     + "# next time a setting changes.\n");
             int res = renderHeight(ctx);
+            boolean autoRes = true;
             for (Opt o : ALL)
                 if (o.env != null && o.env.equals("RECOMP_RES")) {
                     String v = value(ctx, o);
-                    if (!v.equals("auto"))
+                    autoRes = v.equals("auto");
+                    if (!autoRes)
                         try {
                             res = Integer.parseInt(v);
                         } catch (NumberFormatException ignored) { }
                 }
             out.write("RECOMP_RES=" + res + "\n");
+            /* "Panel" is the automatic choice: the renderer caps it by GPU
+             * tier (720p tier 1, 480p tier 0); an explicit value is used as
+             * chosen. */
+            out.write("RECOMP_RES_AUTO=" + (autoRes ? "1" : "0") + "\n");
             for (Opt o : ALL)
                 if (o.env != null && !o.env.equals("RECOMP_RES"))
                     out.write(o.env + "=" + value(ctx, o) + "\n");
+            /* Where the custom Vulkan driver lives when one is chosen: the
+             * hook libs are read from nativeLibraryDir, the driver itself
+             * (named by the package's meta.json) from the app's internal
+             * files -- adrenotools refuses to dlopen from /sdcard. */
+            out.write("RECOMP_VK_HOOK_DIR=" + ctx.getApplicationInfo().nativeLibraryDir + "\n");
+            String drv = "system";
+            for (Opt o : ALL)
+                if (o.env != null && o.env.equals("RECOMP_VK_DRIVER"))
+                    drv = value(ctx, o);
+            if (!drv.equals("system")) {
+                File ddir = new File(ctx.getFilesDir(), "gpu_drivers/" + drv);
+                out.write("RECOMP_VK_DRIVER_DIR=" + ddir.getAbsolutePath() + "/\n");
+                out.write("RECOMP_VK_DRIVER_LIB=" + GpuDrivers.libraryName(ddir) + "\n");
+            }
         } finally {
             out.close();
         }

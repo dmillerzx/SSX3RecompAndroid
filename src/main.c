@@ -38,6 +38,7 @@
 #include "settings.h"
 #include "settings_page.h"
 #include "in_game_menu.h"
+#include "xiso.h"          /* the toolkit's disc image reader */
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -100,6 +101,33 @@ static void logs_prune(const char *pattern, int keep)
 #endif
 #ifdef SSX3_VULKAN
 #include "vkr_backend.h"
+
+#if defined(__ANDROID__)
+/* Boot marking: append one line to <dir>/boot.trace for each step, because a
+ * run that exits early leaves no other record of how far it got. */
+static void boot_trace(const char *what)
+{
+    const char *sl = getenv("RECOMP_STDERR_LOG");
+    char path[1200];
+    const char *slash;
+    FILE *f;
+    if (!sl || !*sl)
+        return;
+    snprintf(path, sizeof path, "%s", sl);
+    slash = strrchr(path, '/');
+    if (!slash)
+        return;
+    snprintf((char *)slash + 1, sizeof path - (size_t)(slash + 1 - path), "boot.trace");
+    f = fopen(path, "a");
+    if (!f)
+        return;
+    fprintf(f, "%s\n", what);
+    fclose(f);
+}
+#else
+static void boot_trace(const char *what) { (void)what; }
+#endif
+
 #endif
 
 /*
@@ -142,7 +170,7 @@ extern ptrdiff_t g_xbox_mem_offset;
  * TODO: Set these from your xbe_parser output.
  * Run: py -3 -m tools.xbe_parser game/default.xbe
  */
-#define YOUR_GAME_ENTRY_POINT   0x00181AD2  /* XBE entry point VA */
+#define YOUR_GAME_ENTRY_POINT   VA(0x00181AD2)  /* XBE entry point VA */
 #define YOUR_GAME_XBE_PATH      "game/default.xbe"
 #define YOUR_GAME_DIR            "game"
 
@@ -354,6 +382,39 @@ void print_guest_regs_and_stack(void)
                 e++;
         }
     }
+}
+
+#if defined(__APPLE__) && !defined(_WIN32)
+/* CoreGraphics, declared here: its headers clash with the Win32 vocabulary
+ * (BOOL, ...) this file uses. Safe from any thread, unlike SDL video. */
+typedef uint32_t CGDirectDisplayID;
+typedef struct CGDisplayMode *CGDisplayModeRef;
+extern CGDirectDisplayID CGMainDisplayID(void);
+extern CGDisplayModeRef CGDisplayCopyDisplayMode(CGDirectDisplayID display);
+extern size_t CGDisplayModeGetPixelWidth(CGDisplayModeRef mode);
+extern size_t CGDisplayModeGetPixelHeight(CGDisplayModeRef mode);
+extern void CGDisplayModeRelease(CGDisplayModeRef mode);
+#endif
+
+/* The primary display's size in pixels (0 if unknown), for the RECOMP_RES and
+ * widescreen "auto" defaults. Windows only had this before; on macOS the game
+ * started at 1080 and 4:3 until the window was resized. */
+static void host_display_size(int *cx, int *cy)
+{
+    *cx = *cy = 0;
+#ifdef _WIN32
+    *cx = GetSystemMetrics(SM_CXSCREEN);
+    *cy = GetSystemMetrics(SM_CYSCREEN);
+#elif defined(__APPLE__)
+    {
+        CGDisplayModeRef m = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        if (m) {
+            *cx = (int)CGDisplayModeGetPixelWidth(m);
+            *cy = (int)CGDisplayModeGetPixelHeight(m);
+            CGDisplayModeRelease(m);
+        }
+    }
+#endif
 }
 
 void print_guest_stack(void)
@@ -598,12 +659,14 @@ void xbox_mmio_write(uint32_t va, uint32_t val, int size)
 }
 
 static void ac97_arm(void) {}
+
 static void install_crash_handler(void) {}
 
 #else /* !_WIN32 */
 
 #include <signal.h>
 #include <ucontext.h>
+#include "uc_regs.h"
 #ifndef __ANDROID__
 #include <execinfo.h>          /* bionic has it only from API 33; the unwinder covers Android */
 #define SSX3_HAVE_BACKTRACE 1
@@ -613,7 +676,9 @@ static void install_crash_handler(void) {}
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(__linux__)
 #include <sys/prctl.h>
+#endif
 #include <sys/mman.h>
 
 #include "mmio_posix.h"
@@ -871,6 +936,106 @@ static int prev_slot(int sig)
 
 /* Trapped device registers are serviced here (src/mmio_posix.c); anything else
  * is a crash and gets reported. */
+/* Answers for guest space nothing backs: reads see zero, writes go nowhere. */
+static uint64_t unbacked_rd(uintptr_t addr, int size)
+{
+    (void)addr; (void)size;
+    return 0;
+}
+
+static void unbacked_wr(uintptr_t addr, uint64_t val, int size)
+{
+    (void)addr; (void)val; (void)size;
+}
+
+/* Path of signals.log, worked out once where allocating is allowed. The
+ * handler runs hundreds of times a second while a title polls an emulated
+ * device register, and snprintf inside it allocates: the heap came apart under
+ * the log pump and scudo aborted the run with 'invalid chunk state' about
+ * twenty seconds in. */
+static char s_sig_log_path[1200];
+
+static void signals_log_init(void)
+{
+    const char *sl = getenv("RECOMP_STDERR_LOG");
+    char *slash;
+
+    s_sig_log_path[0] = 0;
+    if (!sl || !*sl)
+        return;
+    snprintf(s_sig_log_path, sizeof s_sig_log_path, "%s", sl);
+    slash = strrchr(s_sig_log_path, '/');
+    if (!slash)
+        return;
+    snprintf(slash + 1, sizeof s_sig_log_path - (size_t)(slash + 1 - s_sig_log_path),
+             "signals.log");
+}
+
+static char *sig_put_str(char *p, const char *str)
+{
+    while (*str)
+        *p++ = *str++;
+    return p;
+}
+
+static char *sig_put_num(char *p, unsigned long long v, unsigned base, int minwidth)
+{
+    char tmp[24];
+    int n = 0;
+
+    do {
+        tmp[n++] = "0123456789abcdef"[v % base];
+        v /= base;
+    } while (v);
+    while (n < minwidth)
+        tmp[n++] = '0';
+    while (n)
+        *p++ = tmp[--n];
+    return p;
+}
+
+/* Every entry into the handler, appended before anything else runs. The report
+ * is written once and the signal is re-raised, so by then the thread can be
+ * anywhere; this is the only record of what actually faulted. open/write/close
+ * and the formatter above are the whole of it -- nothing here may allocate. */
+static void signals_log(int sig, siginfo_t *si, uintptr_t pc)
+{
+    char line[256];
+    char *p = line;
+    static int lines;
+    int code = si ? si->si_code : 0;
+    int fd;
+
+    if (!s_sig_log_path[0])
+        return;
+    /* After the first 2000 entries every fault is dropped: they arrive
+     * hundreds a second and would bury the one that matters. The unclaimed
+     * fault still gets its full report in crash.txt. */
+    if (lines >= 2000)
+        return;
+    lines++;
+    p = sig_put_str(p, "sig=");
+    p = sig_put_num(p, (unsigned)sig, 10, 0);
+    p = sig_put_str(p, " code=");
+    if (code < 0) {
+        *p++ = '-';
+        code = -code;
+    }
+    p = sig_put_num(p, (unsigned)code, 10, 0);
+    p = sig_put_str(p, " addr=0x");
+    p = sig_put_num(p, (unsigned long long)(uintptr_t)(si ? si->si_addr : (void *)0), 16, 0);
+    p = sig_put_str(p, " pc=0x");
+    p = sig_put_num(p, (unsigned long long)pc, 16, 0);
+    p = sig_put_str(p, " esp=");
+    p = sig_put_num(p, (unsigned)g_esp, 16, 8);
+    *p++ = '\n';
+    fd = open(s_sig_log_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0)
+        return;
+    (void)!write(fd, line, (size_t)(p - line));
+    close(fd);
+}
+
 static void segv_handler(int sig, siginfo_t *si, void *uc_)
 {
     ucontext_t *uc = (ucontext_t *)uc_;
@@ -879,31 +1044,54 @@ static void segv_handler(int sig, siginfo_t *si, void *uc_)
     void *bt[32];
     int n;
 #endif
-#if defined(__aarch64__)
-    uintptr_t pc = (uintptr_t)uc->uc_mcontext.pc;
+    uintptr_t pc = (uintptr_t)UC_PC(uc);
+#if defined(__APPLE__)
+    /* Darwin reports an access to a protected page as SIGBUS. */
+    int is_fault = (sig == SIGSEGV || sig == SIGBUS);
 #else
-    uintptr_t pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    int is_fault = (sig == SIGSEGV);
 #endif
 
     uint32_t insn = 0;
+
+    signals_log(sig, si, pc);
 
     /* The toolkit protects the trapped hardware pages (APU, AC'97, USB OHCI)
      * and resumes the thread itself when a fault lands on one of its
      * registers; only an unclaimed fault is a crash. */
     if (xbox_PosixMmioFault(uc, fault))
         return;
-    if (sig == SIGSEGV && ac97_len && g_xbox_mem_offset
+    if (is_fault && ac97_len && g_xbox_mem_offset
             && mmio_va(fault) >= AC97_BASE && mmio_va(fault) < AC97_BASE + ac97_len
             && ac97_write(uc, fault, &insn))
         return;
-    if (sig == SIGSEGV && g_xbox_mem_offset && mmio_owned(mmio_va(fault))
+    if (is_fault && g_xbox_mem_offset && mmio_owned(mmio_va(fault))
             && mmio_posix_step(uc, fault, mmio_read, mmio_write, &insn))
         return;
+    /* Last resort inside the guest window: space that nothing backs -- the gaps
+     * between the windows, a device page with no model behind it. Hardware
+     * leaves most of it unmapped, but a title that pokes at it would then end
+     * the run here over a register the port simply does not emulate. Answer the
+     * access as uninitialised memory and step over it; the first few are logged
+     * so a stall caused by an answer that never changes can be read back. */
+    if (sig == SIGSEGV && g_xbox_mem_offset
+            && fault >= (uintptr_t)g_xbox_mem_offset
+            && fault - (uintptr_t)g_xbox_mem_offset < 0x100000000ull
+            && mmio_posix_step(uc, fault, unbacked_rd, unbacked_wr, &insn)) {
+        static int logged;
+
+        if (logged < 24) {
+            logged++;
+            fprintf(stderr, "[GUEST] unbacked access at 0x%08X (pc %p) answered 0\n",
+                    mmio_va(fault), (void *)pc);
+        }
+        return;
+    }
 
     /* The word the faulting pc points at: the report then names the instruction,
      * not only an address. pc sits in an executable mapping, so this cannot
      * fault. */
-    {
+    if (pc >= 0x1000) {
         uint32_t w = 0;
         memcpy(&w, (const void *)pc, sizeof w);
         insn = w;
@@ -913,8 +1101,29 @@ static void segv_handler(int sig, siginfo_t *si, void *uc_)
     {
         int saved = dup(2);
         const char *home = getenv("HOME");
+        const char *logp = getenv("RECOMP_STDERR_LOG");
 
-        if (home) {
+        /* RECOMP_STDERR_LOG's directory first: HOME is unset on Android, which
+         * is why a crash there had no report at all. */
+        if (logp && *logp) {
+            char path[1200];
+            const char *slash;
+
+            snprintf(path, sizeof path, "%s", logp);
+            slash = strrchr(path, '/');
+            if (slash) {
+                int fd;
+
+                snprintf((char *)slash + 1, sizeof path - (size_t)(slash + 1 - path),
+                         "crash.txt");
+                fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                if (fd >= 0) {
+                    dup2(fd, 2);
+                    close(fd);
+                }
+            }
+            s_report_saved = saved;
+        } else if (home) {
             char path[600];
             int fd;
 
@@ -929,6 +1138,9 @@ static void segv_handler(int sig, siginfo_t *si, void *uc_)
     }
     fprintf(stderr, "[CRASH] signal %d at pc=%p, fault addr=%p, insn %08X\n",
             sig, (void *)pc, (void *)fault, insn);
+#if defined(__aarch64__) && defined(__linux__)
+    fprintf(stderr, "  ARM64 LR=%p\n", (void *)(uintptr_t)uc->uc_mcontext.regs[30]);
+#endif
     fprintf(stderr, "  Xbox regs: eax=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X\n",
             g_eax, g_ecx, g_edx, g_esp);
     fprintf(stderr, "  Xbox regs: ebx=0x%08X esi=0x%08X edi=0x%08X\n",
@@ -992,6 +1204,7 @@ static void segv_handler(int sig, siginfo_t *si, void *uc_)
 
 static void install_crash_handler(void)
 {
+    signals_log_init();
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = segv_handler;
@@ -1032,6 +1245,14 @@ static int find_game_dir(char *tried, size_t tried_size)
 #endif
     tried[0] = 0;
     for (i = 0; i < n; i++) {
+        /* A disc image (.iso: XISO or a full redump) instead of a folder:
+         * D:\ is then served from it (toolkit xiso.c) and default.xbe is
+         * read out of it. */
+        if (xbox_XisoMount(cand[i])) {
+            snprintf(s_game_dir, sizeof s_game_dir, "%s", cand[i]);
+            snprintf(s_game_xbe, sizeof s_game_xbe, "%s/default.xbe", cand[i]);
+            return 1;
+        }
         snprintf(s_game_xbe, sizeof s_game_xbe, "%s/default.xbe", cand[i]);
         /* Not "is it on disk": a bundled build carries the disc image inside
          * the APK and the file layer serves default.xbe from there. */
@@ -1055,6 +1276,25 @@ typedef void *HINSTANCE;
 int recomp_dispatch_init(void);
 #endif
 
+/* Settings on the command line: an argument RECOMP_<NAME>=<value> sets that
+ * variable, before anything reads one, for a launcher that passes settings
+ * as arguments (RecompLauncher, recomplauncher.json). Other arguments are
+ * ignored, as before. */
+static void args_to_env(int argc, char **argv)
+{
+    int i;
+    for (i = 1; i < argc && argv; i++) {
+        const char *a = argv[i], *eq = a ? strchr(a, '=') : NULL;
+        char name[64];
+        size_t n;
+        if (!eq || strncmp(a, "RECOMP_", 7) || (n = (size_t)(eq - a)) >= sizeof name)
+            continue;
+        memcpy(name, a, n);
+        name[n] = 0;
+        _putenv_s(name, eq + 1);
+    }
+}
+
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
                    LPSTR lpCmdLine, int nCmdShow)
 {
@@ -1069,6 +1309,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     (void)hPrevInstance;
     (void)lpCmdLine;
     (void)nCmdShow;
+#ifdef _WIN32
+    args_to_env(__argc, __argv);
+#endif
+#ifdef _WIN32
+    /* Keep the display (and the PC) awake while the game runs: Windows does
+     * not count controller input as activity, so a race played on a pad
+     * could have the screen switched off under it -- and a display in
+     * power saving blocks or throttles presents (frames drop to 5-10/s). */
+    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+#endif
 
     /* Unbuffered output for immediate visibility during debugging */
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1115,6 +1365,23 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      *     v0.18. */
     if (!getenv("RECOMP_VIDEO_WIDESCREEN")) _putenv_s("RECOMP_VIDEO_WIDESCREEN", "1");
     if (!getenv("RECOMP_VIDEO_480P"))    _putenv_s("RECOMP_VIDEO_480P", "1");
+    /*   RECOMP_VBLANK_SYNC=display: the vblank grid locks to the display's
+     *     refreshes on a 60/120/240 Hz display (free otherwise); "free" =
+     *     the old free-running 60 Hz grid. */
+    if (!getenv("RECOMP_VBLANK_SYNC"))   _putenv_s("RECOMP_VBLANK_SYNC", "display");
+    /*   RECOMP_PRESENT_TIMING=auto: frames are presented paced to the display
+     *     (lock on 60/120/240 Hz, timed under VRR, warned on other rates);
+     *     "legacy" = present each frame as soon as it is ready. */
+    if (!getenv("RECOMP_PRESENT_TIMING")) _putenv_s("RECOMP_PRESENT_TIMING", "auto");
+    {
+        /* RECOMP_FPS above 60 (docs/HIGH-FPS.md): the images between the
+         * game's frames get no motion blur -- with it on they would flicker. */
+        const char *f = getenv("RECOMP_FPS"), *mb = getenv("RECOMP_MBLUR");
+        if (f && *f && atoi(f) != 60 && mb && *mb && atof(mb) > 0.0) {
+            _putenv_s("RECOMP_MBLUR", "0");
+            fprintf(stderr, "[SETTINGS] motion blur off: it does not combine with RECOMP_FPS=%s\n", f);
+        }
+    }
     if (!getenv("RECOMP_AC97_READY"))    _putenv_s("RECOMP_AC97_READY", "1");
     /*   (The DirectSound DSP command word is registered at run time by the
      *     sub_0025BD81 wrapper in ssx3_overrides.c; no RECOMP_DSP_ACK.)
@@ -1133,17 +1400,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      *     enumerates it, reads the XID descriptor and polls reports; input
      *     comes from a host pad, RECOMP_KEYBOARD or the RECOMP_PAD_* probes. */
     if (!getenv("RECOMP_USB"))           _putenv_s("RECOMP_USB", "1");
+#ifdef _WIN32
+    /*   RECOMP_WIN_PLACEHOLDER: under Wine / Proton (Steam Deck) reserve the
+     *   whole guest window before mapping it (toolkit, opt-in), or the race
+     *   load crashes: Wine places host mappings on the ranges the
+     *   contiguous window and the tiled aperture need (PR #42, issue #30).
+     *   Native Windows keeps the fixed base list. */
+    if (!getenv("RECOMP_WIN_PLACEHOLDER")) {
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        if (ntdll && GetProcAddress(ntdll, "wine_get_version"))
+            _putenv_s("RECOMP_WIN_PLACEHOLDER", "1");
+    }
+#endif
     /*   RECOMP_RES: the Vulkan renderer's internal resolution, 1080 =
      *   1440x1080 (4:3 at full-HD height), shown directly in the window;
      *   the guest still gets 640x480. Scripted runs set 1 (live.ps1). */
     if (!getenv("RECOMP_RES")) {
         /* The primary monitor's height (1080, 1440, 2160...), so fullscreen
          * is sharp; 1080 if unknown. */
-        int cy = 0;
+        int cx = 0, cy = 0;
         char buf[16];
-#ifdef _WIN32
-        cy = GetSystemMetrics(SM_CYSCREEN);
-#endif
+        host_display_size(&cx, &cy);
         snprintf(buf, sizeof buf, "%d", cy >= 480 ? cy : 1080);
         _putenv_s("RECOMP_RES", buf);
     }
@@ -1160,10 +1437,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         const char *ws = getenv("RECOMP_WIDESCREEN");
         double a = 0;
         if (ws && !strcmp(ws, "auto")) {
-#ifdef _WIN32
-            int cx = GetSystemMetrics(SM_CXSCREEN), cy = GetSystemMetrics(SM_CYSCREEN);
+            int cx = 0, cy = 0;
+            host_display_size(&cx, &cy);
             a = cy > 0 ? (double)cx / cy : 0;
-#endif
         } else if (ws && strchr(ws, ':')) {
             double w = atof(ws), h = atof(strchr(ws, ':') + 1);
             a = h > 0 ? w / h : 0;
@@ -1244,8 +1520,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         if (!(skip && skip[0] == '0')) {
             const char *poke = getenv("RECOMP_POKE");
             char buf[256];
-            snprintf(buf, sizeof buf, "%s%s0x3083B8:0", poke && *poke ? poke : "",
-                     poke && *poke ? "," : "");
+            snprintf(buf, sizeof buf, "%s%s0x%X:0", poke && *poke ? poke : "",
+                     poke && *poke ? "," : "", VA(0x003083B8));
             _putenv_s("RECOMP_POKE", buf);
         }
     }
@@ -1265,6 +1541,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         else
             fprintf(stderr, "[BOOT] hardware TSO on\n");
     }
+#elif defined(__APPLE__) && defined(__aarch64__)
+    /* macOS gives native processes no switch for the cores' TSO mode (only
+     * Rosetta uses it), so the guest's x86 ordering is not guaranteed. */
+    fprintf(stderr, "[BOOT] macOS arm64: no hardware TSO; expect ordering bugs\n");
 #endif
 
     printf("=== SSX 3 - Static Recompilation ===\n");
@@ -1300,15 +1580,31 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     }
 #endif
 
+
+#if defined(__ANDROID__)
+    /* RECOMP_STDERR_LOG still names the file the startup log goes to, but the
+     * redirect happens in src/android/sdl_main.c: it tees the log pipe into
+     * that file. freopen() on a stderr that was dup2()'d onto the pipe trips
+     * fdsan ("fd 2 is owned by FILE* ...") and aborts the launch. */
+#endif
+
+    boot_trace("step1: load XBE");
     /* Step 1: Load XBE */
     {
         char tried[2200], msg[2600];
         if (!find_game_dir(tried, sizeof tried)) {
             snprintf(msg, sizeof msg,
                      "SSX 3's default.xbe was not found. Looked in:\n%s\n"
+#ifdef _WIN32                    /* disc images: macOS / Linux only so far */
                      "Put your own rip of the disc (default.xbe and the data folder) in a\n"
                      "folder named 'game' next to the program (or its parent folder),\n"
                      "or set RECOMP_GAME_DIR to the folder that holds default.xbe.", tried);
+#else
+                     "Put your own rip of the disc (default.xbe and the data folder, or the\n"
+                     "disc image .iso) in a\n"
+                     "folder named 'game' next to the program (or its parent folder),\n"
+                     "or set RECOMP_GAME_DIR to the folder that holds default.xbe or to the .iso.", tried);
+#endif
             fprintf(stderr, "%s\n", msg);
             MessageBoxA(NULL, msg, "SSX 3", MB_ICONERROR);
             return 1;
@@ -1321,10 +1617,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
             HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
             if (!h || h == INVALID_HANDLE_VALUE || GetFileType(h) == FILE_TYPE_UNKNOWN) {
                 char base[512], logp[600], *slash;
+                const char *rl = getenv("RECOMPLAUNCHER_DATA");
                 SYSTEMTIME st;
-                GetFullPathNameA(s_game_dir, sizeof base, base, NULL);
-                if ((slash = strrchr(base, '\\')) != NULL)
-                    *slash = 0;
+                if (rl && *rl) {
+                    /* Started by RecompLauncher: logs\ in its data folder
+                     * for this game, not beside the player's copy. */
+                    char *p;
+                    snprintf(base, sizeof base, "%s", rl);
+                    /* it may not exist yet: make it, every level */
+                    for (p = base; *p; p++)
+                        if ((*p == '\\' || *p == '/') && p > base && p[-1] != ':') {
+                            char c = *p;
+                            *p = 0;
+                            CreateDirectoryA(base, NULL);
+                            *p = c;
+                        }
+                    CreateDirectoryA(base, NULL);
+                } else {
+                    GetFullPathNameA(s_game_dir, sizeof base, base, NULL);
+                    if ((slash = strrchr(base, '\\')) != NULL)
+                        *slash = 0;
+                }
                 snprintf(logp, sizeof logp, "%s\\logs", base);
                 CreateDirectoryA(logp, NULL);
                 snprintf(s_logs_dir, sizeof s_logs_dir, "%s", logp);
@@ -1339,6 +1652,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
                          st.wDay, st.wHour, st.wMinute, st.wSecond);
                 if (freopen(logp, "w", stderr))
                     setvbuf(stderr, NULL, _IONBF, 0);
+                else    /* a failed freopen leaves stderr closed: a write would abort */
+                    freopen("NUL", "w", stderr);
                 {
                     /* latest.txt: which file is this session's ("send me your log") */
                     char lp[700];
@@ -1366,6 +1681,42 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     printf("XBE loaded: %zu bytes\n", xbe_size);
     journal_session_header(xbe_data, xbe_size, s_game_dir);
 
+    /* This program was lifted from one disc (tools/xbe_port/port.py). Another
+     * build of SSX 3 has the same title id but runs at other addresses: refuse
+     * it instead of starting mid-function. The header's entry point is XORed
+     * with the retail or the debug key. */
+    {
+        uint32_t ent = 0;
+        if (xbe_size >= 0x12C)
+            memcpy(&ent, (const uint8_t *)xbe_data + 0x128, 4);
+        if ((ent ^ 0xA8FC57ABu) != YOUR_GAME_ENTRY_POINT && (ent ^ 0x94859D4Bu) != YOUR_GAME_ENTRY_POINT) {
+            log_msg(LOG_CRITICAL, "SYSTEM", "default.xbe is another build of SSX 3 than this program (%s): "
+                    "run scripts/regen for it (docs/PORTS.md)", SSX3_BUILD_NAME);
+            MessageBoxA(NULL, "This default.xbe is another build of SSX 3 than this program was made for ("
+                        SSX3_BUILD_NAME ").\nRun scripts/regen for it (docs/PORTS.md).",
+                        "Recomp", MB_ICONERROR);
+            free(xbe_data);
+            return 1;
+        }
+    }
+
+    boot_trace("step2: memory layout");
+#if defined(__ANDROID__)
+    /* DirectSound comes up through the AC'97 codec and then polls APU
+     * registers for the DSP handshake. With no model those reads answer zero
+     * for ever and the boot stops on the first poll, so the model is on by
+     * default here. Both halves -- the register trap in the layout and the
+     * model itself -- read this one variable, so it has to be set before the
+     * layout runs. RECOMP_AC97_READY=0 turns it off. */
+    {
+        const char *ac97 = getenv("RECOMP_AC97_READY");
+
+        if (!ac97)
+            setenv("RECOMP_AC97_READY", "1", 0);
+        else if (ac97[0] == '0')
+            unsetenv("RECOMP_AC97_READY");
+    }
+#endif
     /* Step 2: Initialize Xbox memory layout */
     printf("Initializing Xbox memory layout...\n");
     if (!xbox_MemoryLayoutInit(xbe_data, xbe_size)) {
@@ -1376,6 +1727,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         return 1;
     }
 
+    boot_trace("step2: layout returned");
     g_xbox_mem_offset = xbox_GetMemoryOffset();
     printf("Xbox memory mapped. Offset: 0x%llX\n", (unsigned long long)g_xbox_mem_offset);
 
@@ -1395,10 +1747,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 #endif
     }
 
+    boot_trace("step3: kernel");
     /* Step 3: Initialize Xbox kernel */
     printf("Initializing Xbox kernel replacement...\n");
     xbox_kernel_init();
 
+    boot_trace("step4: path init");
     /* Step 4: Set game directory for file I/O path translation */
     {
         extern void xbox_path_init(const char *game_dir, const char *save_dir);
@@ -1411,8 +1765,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
             const char *sys = getenv("RECOMP_SYSTEM_DIR");
             xbox_path_init(s_game_dir, sys && *sys ? sys : NULL);
         }
+        /* Asset mods: read by xbox_path_init (mods/load-order.txt, docs/MODS.md). */
+        {
+            extern int xbox_mods_count(void);
+            extern const char *xbox_mods_name(int i);
+            char list[512];
+            size_t n = 0;
+            int i;
+            list[0] = '\0';
+            for (i = 0; i < xbox_mods_count() && n < sizeof list; i++)
+                n += (size_t)snprintf(list + n, sizeof list - n, "%s%s", i ? ", " : "", xbox_mods_name(i));
+            log_msg(LOG_INFO, "SETTINGS", "asset mods: %s", xbox_mods_count() ? list : "none");
+        }
     }
 
+    boot_trace("step5: kernel bridge");
     /* Step 5: Initialize kernel bridge (thunk table in Xbox memory) */
     printf("Initializing kernel bridge...\n");
     xbox_kernel_bridge_init();
@@ -1438,6 +1805,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         xbox_OhciInit();
     }
 
+    boot_trace("step6: stack");
     /* Step 6: Initialize stack */
     g_esp = XBOX_STACK_TOP;
 
@@ -1446,7 +1814,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      * with the submitted one at device+0x2C. The device pointer lives at
      * 0x0024B0D8. Nothing executes the pushbuffer on the GPU here, so all
      * submitted work is complete; mirror that so the wait terminates. */
-    xbox_Nv2aMirrorFence(0x0024B0D8, 0x2C, 0x30);
+    xbox_Nv2aMirrorFence(VA(0x0024B0D8), 0x2C, 0x30);
 
 #ifdef SSX3_VULKAN
     {
@@ -1455,15 +1823,35 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
          * which is also the fallback when no Vulkan device can be opened. */
         const char *gpu = getenv("RECOMP_GPU");
         int want = !(gpu && (!strcmp(gpu, "sw") || !strcmp(gpu, "0")));
+        int vk_ok = 0;
         extern int ssx3_lensfx_nowait;
         if (want) {
-            if (vkr_backend_install())
+            if (vkr_backend_install()) {
                 ssx3_lensfx_nowait = 1;
-            else
+                vk_ok = 1;
+            } else
                 fprintf(stderr, "[VKR] unavailable, software rasteriser stays\n");
         }
+#ifdef __ANDROID__
+        /* The presenter loop waits at boot for this: without the Vulkan
+         * present it makes its SDL_Renderer (vkr_backend_install already
+         * answered for the path that installs). */
+        if (!vk_ok) {
+            extern void xbox_FramebufferPresentMode(int vk);
+            xbox_FramebufferPresentMode(0);
+        }
+#else
+        (void)vk_ok;
+#endif
     }
 #endif
+    {
+        /* [PERF] frame times on the software rasteriser (the Vulkan backend
+         * calls ssx3_PerfFlip from its own flip). */
+        extern void ssx3_PerfFlip(void);
+        extern void nv2a_exec_set_sw_flip_hook(void (*fn)(void));
+        nv2a_exec_set_sw_flip_hook(ssx3_PerfFlip);
+    }
 
     /*
      * TODO: Pre-initialize CRT globals if needed.
@@ -1528,6 +1916,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         }
     }
 
+    boot_trace("step7: entry");
     /* Step 7: Call the recompiled entry point */
     printf("\nStarting game...\n");
     fflush(stdout);
@@ -1548,6 +1937,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
 static BOOL load_xbe(const char *path, void **out_data, size_t *out_size)
 {
+    if (xbox_XisoMounted()) {
+        size_t n = 0;
+        void *d = xiso_read_all(xbox_XisoMounted(), "default.xbe", &n);
+        if (!d) {
+            fprintf(stderr, "No default.xbe in the disc image %s\n", xiso_path(xbox_XisoMounted()));
+            return FALSE;
+        }
+        *out_data = d;
+        *out_size = n;
+        return TRUE;
+    }
     FILE *f = fopen(path, "rb");
     if (!f) {
         /* A bundled build has no default.xbe on the filesystem: it lives in
@@ -1618,16 +2018,51 @@ static void web_setup(void)
 }
 #endif
 
+#if defined(__APPLE__) && !defined(_WIN32)
+#include <pthread.h>
+static int s_apple_rc;
+static void *apple_game_thread(void *arg)
+{
+    extern void xbox_FramebufferMainThreadQuit(void);
+    (void)arg;
+    s_apple_rc = WinMain(NULL, NULL, NULL, 0);
+    xbox_FramebufferMainThreadQuit();
+    return NULL;
+}
+#endif
+
 /* Console entry point (for debugging -- lets you see printf output) */
 int main(int argc, char **argv)
 {
+#ifndef _WIN32
+    args_to_env(argc, argv);    /* WinMain does it on Windows */
+#else
     (void)argc;
     (void)argv;
+#endif
 #if defined(__EMSCRIPTEN__)
     web_setup();
 #endif
 #ifdef _WIN32
     return WinMain(GetModuleHandle(NULL), NULL, GetCommandLineA(), SW_SHOW);
+#elif defined(__APPLE__)
+    /* macOS: the window and its events must live on the main thread, so the
+     * game runs on its own thread (with a main-thread-sized stack and more:
+     * guest call chains are native call chains) and the main thread runs the
+     * window loop (fb_present_sdl.c) once the game asks for a window. */
+    {
+        extern void xbox_FramebufferMainThreadRun(void);
+        pthread_attr_t a;
+        pthread_t th;
+
+        pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 256u << 20);
+        if (pthread_create(&th, &a, apple_game_thread, NULL) != 0)
+            return WinMain(NULL, NULL, NULL, 0);
+        xbox_FramebufferMainThreadRun();
+        pthread_join(th, NULL);
+        return s_apple_rc;
+    }
 #else
     return WinMain(NULL, NULL, NULL, 0);
 #endif

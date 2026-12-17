@@ -1,8 +1,11 @@
 package com.douglashalse.ssx3;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.graphics.Canvas;
 import android.graphics.RectF;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.MotionEvent;
 import android.view.View;
@@ -46,9 +49,12 @@ public class SettingsActivity extends Activity {
         readReport();
         setContentView(options = new Options());
         options.setOnApplyWindowInsetsListener((v, insets) -> {
-            android.graphics.Insets i = insets.getInsets(
-                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            options.setInsets(i.left, i.top, i.right, i.bottom);
+            /* API 30, like the launcher's: on 29 the page keeps its margins. */
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                android.graphics.Insets i = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                options.setInsets(i.left, i.top, i.right, i.bottom);
+            }
             return insets;
         });
         hideSystemBars();
@@ -68,10 +74,51 @@ public class SettingsActivity extends Activity {
         if (options != null) options.invalidate();
     }
 
+    private static final int PICK_IMAGE = 0x5358;
+
+    /**
+     * Pick a disc image from here and hand it to the launcher: that screen owns
+     * the extractor and the progress it reports, and this one has nothing to
+     * say about either.
+     */
+    private void pickImage() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        startActivityForResult(i, PICK_IMAGE);
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != PICK_IMAGE) return;
+        Uri uri = res == RESULT_OK && data != null ? data.getData() : null;
+        if (uri == null) return;
+        /* CLEAR_TOP on its own rebuilds the launcher, so onCreate sees the extra
+         * exactly as it would after a pick made on that screen. */
+        startActivity(new Intent(this, LauncherActivity.class)
+                .putExtra("import_uri", uri.toString())
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
+        finish();
+    }
+
     @Override
     public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         if (focused) hideSystemBars();
+    }
+
+    /* The LAST RUN head is one ellipsised line; the renderer's path string now
+     * carries three choices, so the screen gets compact words and the full
+     * string stays in vkr_report.txt. */
+    private static String shortPath(String p) {
+        return p.replace(", ", " · ")
+                .replace("render pass path", "render pass")
+                .replace("dynamic rendering", "dyn render")
+                .replace("push descriptors", "push")
+                .replace("descriptor sets", "sets")
+                .replace("baked state", "baked")
+                .replace("dynamic state", "dyn state");
     }
 
     private void readReport() {
@@ -87,7 +134,7 @@ public class SettingsActivity extends Activity {
                 if (eq <= 0) continue;
                 String k = line.substring(0, eq).trim();
                 String v = line.substring(eq + 1).trim();
-                if (k.equals("path")) reportPath = v;
+                if (k.equals("path")) reportPath = shortPath(v);
                 else if (k.equals("vulkan")) reportVer = v;
                 else if (k.equals("device")) reportDev = v;
                 else if (k.equals("why")) reportWhy = v;
@@ -170,17 +217,13 @@ public class SettingsActivity extends Activity {
             header(c);
             rail(c);
             content(c);
+            lastRun(c);
             footer(c);
             c.restore();
         }
 
         private void header(Canvas c) {
             Ui.text(c, "OPTIONS", dp(26), dp(44), sp(21), FG, Ui.COND, -0.06f);
-            Ui.tracked(c, "APPLIED THE NEXT TIME YOU PRESS PLAY", dp(27), dp(58), sp(7),
-                    MUTED, Ui.MED, dp(1.1f));
-            String cfg = "RECOMP.CFG";
-            Ui.tracked(c, cfg, w - dp(26) - Ui.trackedWidth(cfg, sp(8), Ui.MONO, dp(0.8f)),
-                    dp(38), sp(8), ICE, Ui.MONO, dp(0.8f));
         }
 
         private void rail(Canvas c) {
@@ -209,26 +252,39 @@ public class SettingsActivity extends Activity {
                 hits.add(hit);
             }
 
-            Ui.text(c, "BACK", dp(42), panelBottom + dp(26), sp(10), 0xFF8FA3B3, Ui.MED, 0);
+            /* Sized to be hit without looking: the label alone was a 10sp word
+             * in a corner, which is not a target on a phone in landscape. */
+            float bw = dp(112), bh = dp(36), bx = dp(26), by = panelBottom + dp(10);
+            Ui.rr(c, bx, by, bx + bw, by + bh, dp(7), 0x0EFFFFFF);
+            Ui.rrLine(c, bx, by, bx + bw, by + bh, dp(7), 0x33FFFFFF, dp(0.8f));
+            Ui.text(c, "‹  BACK", bx + dp(16), Ui.centred(by, by + bh, sp(12), Ui.MED), sp(12),
+                    0xFFE6EFF6, Ui.MED, 0);
             Hit back = new Hit();
-            back.r.set(dp(26), panelBottom + dp(6), dp(140), panelBottom + dp(40));
+            back.r.set(bx, by, bx + bw, by + bh);
             back.tap = this::close;
             hits.add(back);
 
-            /* What the last run of the game got from its driver: the one thing a
-             * report about a device needs, and the reason this is on screen. */
-            float bw = railW - dp(16);
-            float y = panelBottom + dp(52);
-            Ui.tracked(c, "LAST RUN", dp(42), y, sp(7), 0xFF4E6172, Ui.MED, dp(1));
-            Ui.tracked(c, Ui.fitTracked(reportHead(), bw, sp(7.5f), Ui.MED, dp(0.9f)),
-                    dp(42), y + dp(15), sp(7.5f), reportColour(), Ui.MED, dp(0.9f));
-            Ui.tracked(c, Ui.fitTracked(reportTail(), bw, sp(7.5f), Ui.MED, dp(0.9f)),
-                    dp(42), y + dp(28), sp(7.5f), 0xFF8FA3B3, Ui.MED, dp(0.9f));
         }
 
         private void close() {
             SettingsActivity.this.finish();
         }
+        /* What the last run of the game got from its driver: the one thing a
+         * report about a device needs, and the reason this is on screen. It
+         * sits under the options, not under the rail: on a phone in landscape
+         * the rail ends too low for three lines, and the block ran off the
+         * bottom of the screen with its values cut. */
+        private void lastRun(Canvas c) {
+            float l = dp(26) + dp(176) + dp(22);
+            float y = h - dp(52);
+            float rw = w - dp(26) - dp(190) - l;
+            Ui.tracked(c, "LAST RUN", l, y, sp(7), 0xFF4E6172, Ui.MED, dp(1));
+            Ui.tracked(c, Ui.fitTracked(reportHead(), rw, sp(7.5f), Ui.MED, dp(0.9f)),
+                    l, y + dp(14), sp(7.5f), reportColour(), Ui.MED, dp(0.9f));
+            Ui.tracked(c, Ui.fitTracked(reportTail(), rw, sp(7.5f), Ui.MED, dp(0.9f)),
+                    l, y + dp(26), sp(7.5f), 0xFF8FA3B3, Ui.MED, dp(0.9f));
+        }
+
 
         private void content(Canvas c) {
             float l = dp(26) + dp(176) + dp(22);
@@ -248,6 +304,23 @@ public class SettingsActivity extends Activity {
 
             float rowsUsed = (opts.size() + 1) / 2;
             float hintY = top + dp(6) + rowsUsed * (rowH + dp(6)) + dp(10);
+
+            /* Replacing the image is setup, not something a player does twice, so
+             * it sits with the other advanced knobs instead of on the home
+             * screen taking a tile from the two actions that matter there. */
+            if (groups.get(group).equals(Settings.ADVANCED)) {
+                Ui.rr(c, l, hintY, r, hintY + dp(34), dp(6), 0x14FF7A12);
+                Ui.rrLine(c, l, hintY, r, hintY + dp(34), dp(6), 0x55FF7A12, dp(0.8f));
+                Ui.text(c, "Import another disc image", l + dp(12),
+                        Ui.centred(hintY, hintY + dp(34), sp(10.5f), Ui.MED), sp(10.5f),
+                        0xFFFFB078, Ui.MED, 0);
+                Hit hit = new Hit();
+                hit.r.set(l, hintY, r, hintY + dp(34));
+                hit.tap = SettingsActivity.this::pickImage;
+                hits.add(hit);
+                hintY += dp(46);
+            }
+
             if (hintY < h - dp(76)) {
                 Ui.tracked(c, "THE GAME'S OWN OPTIONS ARE SEPARATE · THESE ARE READ WHEN IT STARTS",
                         l, hintY, sp(7), 0xFF4E6172, Ui.MED, dp(0.8f));
@@ -263,18 +336,28 @@ public class SettingsActivity extends Activity {
                 return "NOT YET RUN";
             if (reportPath.equals("refused"))
                 return "REFUSED · NO " + (reportWhy == null ? "DRIVER" : reportWhy.toUpperCase());
-            return "VULKAN " + (reportVer == null ? "?" : reportVer) + " · "
-                    + reportPath.toUpperCase();
+            /* The profile sent this run to the software rasteriser: the reason
+             * is what a report needs, so it takes the line that would name the
+             * path. */
+            if (reportPath.equals("software"))
+                return "SOFTWARE · " + (reportWhy == null ? "GPU SKIPPED" : reportWhy.toUpperCase());
+            /* The path, not the version: three choices do not fit beside "VK 1.x",
+             * and the tail carries that. */
+            return reportPath.toUpperCase();
         }
 
         private String reportTail() {
             if (reportPath == null)
                 return "PRESS PLAY ONCE";
-            return reportDev == null ? "" : reportDev.toUpperCase();
+            String d = reportDev == null ? "?" : reportDev.toUpperCase();
+            return reportVer == null ? d : d + " · VK " + reportVer;
         }
 
         private int reportColour() {
-            return reportPath != null && reportPath.equals("refused") ? 0xFFFF8A6A : 0xFF6FA8C8;
+            if (reportPath == null)
+                return 0xFF6FA8C8;
+            return reportPath.equals("refused") || reportPath.equals("software")
+                    ? 0xFFFF8A6A : 0xFF6FA8C8;
         }
 
         private void row(Canvas c, Settings.Opt o, float l, float y, float gw, float rowH) {
@@ -359,16 +442,9 @@ public class SettingsActivity extends Activity {
         }
 
         private void footer(Canvas c) {
-            float l = dp(26) + dp(176) + dp(22);
             String reset = "RESET TO DEFAULTS";
             float rw = Ui.trackedWidth(reset, sp(8), Ui.MED, dp(1));
             float rx = w - dp(26) - rw;
-
-            /* The path is worth showing; it does not get to run into the button. */
-            String where = ("WRITTEN TO " + new File(root, "recomp.cfg")).toUpperCase();
-            float avail = rx - dp(26) - l;
-            Ui.tracked(c, Ui.fitTracked(where, avail, sp(7), Ui.MED, dp(0.9f)),
-                    l, h - dp(38), sp(7), 0xFF4E6172, Ui.MED, dp(0.9f));
 
             Ui.tracked(c, reset, rx, h - dp(38), sp(8), 0xFFFFB078, Ui.MED, dp(1));
             Hit hit = new Hit();

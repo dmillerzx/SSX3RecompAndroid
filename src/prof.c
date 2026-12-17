@@ -10,6 +10,11 @@
  * RECOMP_PROFILE=<path>     start the sampler, write samples here
  * RECOMP_PROFILE_DELAY=<s>  arm it this many seconds in (skip loading screens)
  */
+#ifdef _WIN32
+/* The sampler is POSIX (ITIMER_PROF, ucontext, /proc/task); on Windows
+ * RECOMP_PROFILE is accepted and does nothing. */
+void ssx3_prof_start(const char *path) { (void)path; }
+#else
 #include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
@@ -116,6 +121,22 @@ static void prof_dump(void) {
     }
     fclose(f);
     rename(tmp, s_out);
+    /* RECOMP_PROFILE_MAPS=1: the address map beside the profile, to name the
+     * code dladdr could not (a JIT region, an anonymous mapping). */
+    if (getenv("RECOMP_PROFILE_MAPS")) {
+        char mp[512], buf[1024];
+        size_t k;
+        FILE *in, *o;
+        snprintf(mp, sizeof mp, "%s.maps", s_out);
+        if ((in = fopen("/proc/self/maps", "r")) != NULL) {
+            if ((o = fopen(mp, "w")) != NULL) {
+                while ((k = fread(buf, 1, sizeof buf, in)) > 0)
+                    fwrite(buf, 1, k, o);
+                fclose(o);
+            }
+            fclose(in);
+        }
+    }
 }
 
 /* A phone that is killed with SIGKILL never reaches atexit, so the samples are
@@ -155,3 +176,4 @@ void ssx3_prof_start(const char *path) {
     if (pthread_create(&th, NULL, prof_flusher, NULL) == 0)
         pthread_detach(th);
 }
+#endif

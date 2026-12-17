@@ -14,9 +14,12 @@ cd "$ROOT"
 BT=${BT:-C:/Android/android-14}                     # build-tools 34
 PLATFORM=${PLATFORM:-C:/Android/sdk/platforms/android-34/android.jar}
 ABI=${ABI:-arm64-v8a}
-SDL_LIB=${SDL_LIB:-C:/Android/sdl-prefix/lib/libSDL2.so}
+SDL_LIB=${SDL_LIB:-C:/Android/sdl-prefix-16k/lib/libSDL2.so}   # 16 KB pages: docs/android/PAGES.md
+ASSETS=${ASSETS:-$ROOT/android/assets}
+# The four libadrenotools hook libs (see the find in the driver card).
+HOOK_DIR=${HOOK_DIR:-build-android/adrenotools/src/hook}
 OUT=${OUT:-build/android}
-APK_NAME=${APK_NAME:-ssx3-debug.apk}
+APK_NAME=${APK_NAME:-}
 PKG=com.douglashalse.ssx3
 
 # What this APK is built from, stamped into it so the launcher can say so and
@@ -27,12 +30,17 @@ PKG=com.douglashalse.ssx3
 COMMIT=${COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}
 # This APK is built from two repositories -- this one and the toolkit branch
 # that supplies the runtime, the renderer and the touch pad -- so it names both.
-TOOLKIT_DIR=${TOOLKIT_DIR:-${XBOXRECOMP_DIR:-$(sed -n 's/^XBOXRECOMP_DIR:[A-Z]*=//p' "$ROOT/build-android/CMakeCache.txt" 2>/dev/null | head -1)}}
-TOOLKIT_DIR=${TOOLKIT_DIR:-$(cd "$ROOT/.." && pwd)/xboxrecomp}
+TOOLKIT_DIR=${TOOLKIT_DIR:-${XBOXRECOMP_DIR:-$(sed -n 's/^XBOXRECOMP_DIR:[A-Z]*=//p' "$ROOT/build-android/CMakeCache.txt" 2>/dev/null | head -1 || true)}}
+TOOLKIT_DIR=${TOOLKIT_DIR:-$ROOT/third_party/xboxrecomp}
 TOOLKIT_COMMIT=${TOOLKIT_COMMIT:-$( (cd "$TOOLKIT_DIR" 2>/dev/null && git rev-parse --short HEAD 2>/dev/null) || true )}
 BUILD_DATE=${BUILD_DATE:-$(date +%Y-%m-%d)}
 VERSION_CODE=${VERSION_CODE:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}
 RELEASE=${RELEASE:-0}
+# Release and dev builds must not share a path: a release was once published
+# from a copy of the build directory while this script had signed a different
+# file, and the asset that reached the tester was unsigned. A release also has
+# no business being called "debug" in the name a user downloads.
+[ -n "${APK_NAME:-}" ] || { if [ "$RELEASE" = "1" ]; then APK_NAME=ssx3-release.apk; else APK_NAME=ssx3-debug.apk; fi; }
 if [ -n "${VERSION_NAME:-}" ]; then
     VERSION_NAME=${VERSION_NAME#v}
 elif [ -n "${VERSION_BASE:-}" ]; then
@@ -48,6 +56,14 @@ fi
 NATIVE=${NATIVE:-build-android/libmain.so}
 IMPORT=${IMPORT:-build-android/libssx3import.so}
 [ -f "$NATIVE" ] || { echo "missing $NATIVE: run the NDK build first" >&2; exit 1; }
+# Packaging a library older than the sources it should contain produces an APK
+# that runs the previous binary while every check here passes -- and the
+# failure looks like "the change I just made never ran".
+if [ -z "${ALLOW_STALE_NATIVE:-}" ]; then
+    newer=$(find "$ROOT/src" "$ROOT/third_party/xboxrecomp/src" -newer "$NATIVE" \
+                 \( -name '*.c' -o -name '*.h' -o -name 'CMakeLists.txt' \) -print -quit 2>/dev/null)
+    [ -z "$newer" ] || { echo "!! $NATIVE is older than $newer -- rebuild before packaging" >&2; exit 1; }
+fi
 [ -f "$IMPORT" ] || { echo "missing $IMPORT: run the NDK build first" >&2; exit 1; }
 [ -f "$SDL_LIB" ] || { echo "missing $SDL_LIB" >&2; exit 1; }
 
@@ -83,12 +99,16 @@ grep -n 'android:version' "$OUT/AndroidManifest.xml" | head -2
 echo "== resources"
 "$BT/aapt2.exe" compile --dir android/res -o "$OUT/res/resources.zip"
 
+# aapt2 is a native binary: git-bash's /c/... paths are not understood by it.
+ASSETS_WIN=$(cd "$ASSETS" && pwd -W 2>/dev/null || echo "$ASSETS")
+
 echo "== manifest + resources -> base.apk"
 "$BT/aapt2.exe" link -o "$OUT/base.apk" \
     -I "$PLATFORM" \
     --manifest "$OUT/AndroidManifest.xml" \
+    -A "$ASSETS_WIN" \
     --java "$OUT/gen" \
-    --min-sdk-version 30 --target-sdk-version 34 \
+    --min-sdk-version 29 --target-sdk-version 34 \
     "$OUT/res/resources.zip"
 
 echo "== java"
@@ -110,20 +130,43 @@ echo "== package"
 cp "$NATIVE"  "$OUT/lib/$ABI/libmain.so"
 cp "$IMPORT"  "$OUT/lib/$ABI/libssx3import.so"
 cp "$SDL_LIB" "$OUT/lib/$ABI/libSDL2.so"
+for h in libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so libhook_impl.so; do
+    [ -f "$HOOK_DIR/$h" ] || { echo "missing $HOOK_DIR/$h (set HOOK_DIR; the driver card's find prints the dir)" >&2; exit 1; }
+    cp "$HOOK_DIR/$h" "$OUT/lib/$ABI/$h"
+done
 STRIP=${STRIP:-C:/Android/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe}
 [ -x "$STRIP" ] && "$STRIP" --strip-unneeded "$OUT/lib/$ABI/libmain.so" \
                           "$OUT/lib/$ABI/libssx3import.so" \
-                          "$OUT/lib/$ABI/libSDL2.so"
-python - "$OUT/base.apk" "$OUT/dex/classes.dex" \
-    "$OUT/lib/$ABI/libmain.so" "$OUT/lib/$ABI/libssx3import.so" \
-    "$OUT/lib/$ABI/libSDL2.so" "$ABI" <<'PY'
-import sys, zipfile
-apk, dex, libmain, libimport, libsdl, abi = sys.argv[1:7]
+                          "$OUT/lib/$ABI/libSDL2.so" \
+                          "$OUT/lib/$ABI/libmain_hook.so" \
+                          "$OUT/lib/$ABI/libfile_redirect_hook.so" \
+                          "$OUT/lib/$ABI/libgsl_alloc_hook.so" \
+                          "$OUT/lib/$ABI/libhook_impl.so"
+
+# A 16 KB-page device refuses to load a library whose PT_LOAD alignment is
+# 4 KB ("has invalid ELF alignment"), and that failure looks like a missing
+# file. The check is here because SDL2 is built outside this repository.
+READELF=${READELF:-C:/Android/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe}
+if [ -x "$READELF" ]; then
+    for so in libmain.so libssx3import.so libSDL2.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so libhook_impl.so; do
+        align=$("$READELF" -l "$OUT/lib/$ABI/$so" | awk '/^  LOAD/{print $NF}' | sort -u | tr '\n' ' ')
+        case "$align" in
+            *0x4000*) ;;
+            *) echo "$so: PT_LOAD alignment $align, 16 KB is required." >&2
+               echo "  Relink it with -Wl,-z,max-page-size=16384; for SDL2 see" >&2
+               echo "  docs/android/PAGES.md (16 KB pages)." >&2
+               exit 1 ;;
+        esac
+    done
+fi
+python - "$OUT/base.apk" "$OUT/dex/classes.dex" "$OUT/lib/$ABI" "$ABI" <<'PY'
+import os, sys, zipfile
+apk, dex, libdir, abi = sys.argv[1:5]
 with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
     z.write(dex, "classes.dex")
-    z.write(libmain, "lib/%s/libmain.so" % abi)
-    z.write(libimport, "lib/%s/libssx3import.so" % abi)
-    z.write(libsdl, "lib/%s/libSDL2.so" % abi)
+    for f in sorted(os.listdir(libdir)):
+        if f.endswith(".so"):
+            z.write(os.path.join(libdir, f), "lib/%s/%s" % (abi, f))
 PY
 
 echo "== align + sign"
@@ -134,11 +177,15 @@ if [ ! -f "$KS" ]; then
         -dname "CN=SSX 3 Android port, O=local"
     echo "   created $KS"
 fi
-"$BT/zipalign.exe" -f 4 "$OUT/base.apk" "$OUT/aligned.apk"
+"$BT/zipalign.exe" -f 4 "$OUT/base.apk" "$OUT/aligned-unsigned.apk"
 "$BT/apksigner.bat" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
     --v1-signing-enabled false --v2-signing-enabled true \
-    --out "$OUT/$APK_NAME" "$OUT/aligned.apk"
-"$BT/apksigner.bat" verify --print-certs "$OUT/$APK_NAME" | head -3
+    --out "$OUT/$APK_NAME" "$OUT/aligned-unsigned.apk"
+rm -f "$OUT/aligned-unsigned.apk"
+"$BT/apksigner.bat" verify --print-certs "$OUT/$APK_NAME" | head -3 || {
+    echo "!! $OUT/$APK_NAME does not verify -- do not publish it" >&2
+    exit 1
+}
 
 ls -la "$OUT/$APK_NAME"
 echo
