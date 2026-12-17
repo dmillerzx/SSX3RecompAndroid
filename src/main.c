@@ -1091,7 +1091,7 @@ static void segv_handler(int sig, siginfo_t *si, void *uc_)
     /* The word the faulting pc points at: the report then names the instruction,
      * not only an address. pc sits in an executable mapping, so this cannot
      * fault. */
-    {
+    if (pc >= 0x1000) {
         uint32_t w = 0;
         memcpy(&w, (const void *)pc, sizeof w);
         insn = w;
@@ -1138,6 +1138,9 @@ static void segv_handler(int sig, siginfo_t *si, void *uc_)
     }
     fprintf(stderr, "[CRASH] signal %d at pc=%p, fault addr=%p, insn %08X\n",
             sig, (void *)pc, (void *)fault, insn);
+#if defined(__aarch64__) && defined(__linux__)
+    fprintf(stderr, "  ARM64 LR=%p\n", (void *)(uintptr_t)uc->uc_mcontext.regs[30]);
+#endif
     fprintf(stderr, "  Xbox regs: eax=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X\n",
             g_eax, g_ecx, g_edx, g_esp);
     fprintf(stderr, "  Xbox regs: ebx=0x%08X esi=0x%08X edi=0x%08X\n",

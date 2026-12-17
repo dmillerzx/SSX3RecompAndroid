@@ -2511,10 +2511,6 @@ VkrContext *vkr_create(void)
                 has_push = 1;
             if (!strcmp(ex[k].extensionName, "VK_EXT_extended_dynamic_state"))
                 has_eds = 1;
-#ifdef __ANDROID__
-            if (!strcmp(ex[k].extensionName, "VK_ANDROID_external_memory_android_hardware_buffer"))
-                c->has_ahb = 1;
-#endif
         }
         push_core = VK_API_VERSION_MAJOR(dev_api) > 1 || VK_API_VERSION_MINOR(dev_api) >= 4;
 #ifdef SSX3_VK_PUSH_DESC_EXT
