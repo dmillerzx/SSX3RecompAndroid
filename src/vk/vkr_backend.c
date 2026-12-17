@@ -86,12 +86,10 @@ extern void xbox_FramebufferPublishShared(int tex, uint32_t w, uint32_t h, doubl
 extern double xbox_FrameVblankPop(void);
 extern void xbox_FrameVblankFlush(void);
 extern double xbox_VblankLastEdgeMs(void);
-extern void xbox_FramebufferPublishAHB(void *ahb, uint32_t w, uint32_t h);
 /* Diagnostic counters for the frame-stall watchdog in thread_dump.c: the first
  * tells whether the guest is still submitting frames, the second whether the
  * presenter is still publishing them. */
 volatile unsigned long ssx3_JobsSubmitted, ssx3_FramesPresented;
-extern void xbox_FramebufferPublishAHB(void *ahb, uint32_t w, uint32_t h);
 extern int ssx3_WidescreenNow(void);
 extern int ssx3_InGame(void);
 extern int ssx3_InGameMenuUp(void);
@@ -583,15 +581,10 @@ static void *flip_thread(void *unused)
         if (px)
             hf_check(j.slot, 0);
         {
-            uint32_t fw = 0, fh = 0;
-            void *ahb = vkr_frame_ahb(s_vk, j.slot, &fw, &fh);
-            if (ahb && !j.shot) {
-                xbox_FramebufferPublishAHB(ahb, fw, fh);
-                ssx3_FramesPresented++;
-                vkr_frame_published();
-            } else if (px) {
+            if (px) {
                 uint8_t *surf = (uint8_t *)xbox_GuestToHost(j.offset);
                 const uint8_t *full;
+                uint32_t fw = 0, fh = 0;
             for (y = 0; y < j.h; y++)
                 memcpy(surf + (size_t)(j.y + y) * j.pitch + (size_t)j.x * 4,
                        px + (size_t)y * j.w * 4, (size_t)j.w * 4);
