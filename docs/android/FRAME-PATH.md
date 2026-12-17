@@ -19,6 +19,20 @@ Two frames are in flight, so the render thread does not wait for the present. Wh
 bandwidth and CPU: at panel height the full image is 2.5 MPix, 10 MB down and 10 MB up per frame at
 60 FPS, plus a CPU gamma pass over it.
 
+## The swapchain present (Android)
+
+`vkr_flip_submit` now blits the resolved image straight into a window swapchain image
+(`src/vk/vkr_present_inc.h`; the gamma LUT is applied in the blit shader, `present.frag`) and draws
+the touch pad, the FPS counter and the port's own screens as Vulkan geometry over it
+(`overlay.vert/.frag`); `vkQueuePresentKHR` shows it. The 640×480 guest copy stays. The readback
+path above remains for `RECOMP_VK_PRESENT=0`, for a device the renderer declines (software
+rasteriser) and as the fallback when the surface cannot be created.
+
+Measured on the S24 (Snow Jam, 2340×1080, `RECOMP_VKR_PASSLOG` / `RECOMP_VKR_GPUPROF`): GPU
+9.6–10.8 ms a frame, 5 passes (2–3 offscreen switches to 128×128 shadow maps, which cost nothing
+measurable: skipping the shadow draws leaves GPU time unchanged), the same GPU time at 720p as at
+1080p (not fill-bound), the present pass about 2.4 ms.
+
 ## Measured (PERF.md, S24, Snow Jam)
 
 | internal target | mean FPS | p10 | GPU ms |
@@ -62,6 +76,14 @@ The GPU register poller is `nv2a_reg_ack_thread` in the toolkit
 those inside `sched_yield`. It should block on the event the executor signals on a GPU kickoff, with
 a 1 ms timeout as the fallback for guest writes that have no event. Target: under 2% CPU with no
 frame-time change; measure with `RECOMP_PROFILE` before and after.
+
+Done: the poller spins 50 us after an ack (`RECOMP_ACK_IDLE_US`) and then waits 200 us at a time
+(`RECOMP_ACK_SLEEP_US`) instead of the 2 ms spin window and 1 ms sleeps; the executor's loop sleeps
+200 us chunks after 300 us idle at PUT too (`RECOMP_EXEC_IDLE_US`, `RECOMP_EXEC_SLEEP_US`, POSIX).
+The poller dropped from 12.5% to ~5% of the process's CPU samples at a 200 us ack latency instead
+of the microseconds it spun for. A 1 ms sleep was tried and is the wrong shape for either thread:
+it put the title's KickOff spin (`sub_00234A10`) from 1.3% to 15.5% of the process and the
+executor's cost 3 frames per 10 s. Numbers in PERF.md.
 
 ## 13 — backgrounding
 

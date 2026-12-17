@@ -1008,11 +1008,9 @@ static void signals_log(int sig, siginfo_t *si, uintptr_t pc)
 
     if (!s_sig_log_path[0])
         return;
-    /* Cap total logged entries: handled device faults arrive with both
-     * code == 1 (SEGV_MAPERR, unbacked guest/MMIO) and code == 2 (SEGV_ACCERR)
-     * hundreds of thousands of times per run and would otherwise saturate
-     * storage with multi-GB open/write/close traffic. Unclaimed crashes still
-     * write full diagnostics to crash.txt. */
+    /* After the first 2000 entries every fault is dropped: they arrive
+     * hundreds a second and would bury the one that matters. The unclaimed
+     * fault still gets its full report in crash.txt. */
     if (lines >= 2000)
         return;
     lines++;
@@ -1822,15 +1820,35 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
          * which is also the fallback when no Vulkan device can be opened. */
         const char *gpu = getenv("RECOMP_GPU");
         int want = !(gpu && (!strcmp(gpu, "sw") || !strcmp(gpu, "0")));
+        int vk_ok = 0;
         extern int ssx3_lensfx_nowait;
         if (want) {
-            if (vkr_backend_install())
+            if (vkr_backend_install()) {
                 ssx3_lensfx_nowait = 1;
-            else
+                vk_ok = 1;
+            } else
                 fprintf(stderr, "[VKR] unavailable, software rasteriser stays\n");
         }
+#ifdef __ANDROID__
+        /* The presenter loop waits at boot for this: without the Vulkan
+         * present it makes its SDL_Renderer (vkr_backend_install already
+         * answered for the path that installs). */
+        if (!vk_ok) {
+            extern void xbox_FramebufferPresentMode(int vk);
+            xbox_FramebufferPresentMode(0);
+        }
+#else
+        (void)vk_ok;
+#endif
     }
 #endif
+    {
+        /* [PERF] frame times on the software rasteriser (the Vulkan backend
+         * calls ssx3_PerfFlip from its own flip). */
+        extern void ssx3_PerfFlip(void);
+        extern void nv2a_exec_set_sw_flip_hook(void (*fn)(void));
+        nv2a_exec_set_sw_flip_hook(ssx3_PerfFlip);
+    }
 
     /*
      * TODO: Pre-initialize CRT globals if needed.

@@ -1,13 +1,12 @@
 #include "vkr.h"
 #include "vkr_compat.h"
+#include "vkr_pipekeys.h"
+#include "frag_spv.h"
+#include "vsh_spv.h"
 
-#if defined(__ANDROID__)
-# include <android/log.h>
-# include <android/hardware_buffer.h>
-# define VKRLOG(...) __android_log_print(ANDROID_LOG_INFO, "SSX3PERF", __VA_ARGS__)
-#else
-# define VKRLOG(...) fprintf(stderr, __VA_ARGS__)
-#endif
+/* [GPUPROF] lines go to stderr like other log lines (the session log file on
+ * Android), not a separate logcat tag. */
+#define VKRLOG(...) fprintf(stderr, __VA_ARGS__)
 #include "../log.h"
 #include "../gpu_profile.h"
 
@@ -16,14 +15,10 @@
 #endif
 
 #include "vkr_thread.h"
-#include "vsh_spv.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <vulkan/vulkan.h>
-#ifdef __ANDROID__
-#include <vulkan/vulkan_android.h>
-#endif
 
 #include "xbox_vert_spv.h"
 #include "xbox_frag_spv.h"
@@ -35,9 +30,15 @@
 #include "crt_frag_spv.h"
 #include "scene_frag_spv.h"
 #include "scene_frag_ms_spv.h"
+#include "present_vert_spv.h"
+#include "present_frag_spv.h"
+#include "overlay_vert_spv.h"
+#include "overlay_frag_spv.h"
+#ifdef __ANDROID__
+#include <android/native_window.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
-#include <vulkan/vulkan_win32.h>
 #define strtok_r strtok_s
 #else
 #include <time.h>
@@ -46,13 +47,14 @@
 
 /* Fetched from the device: loaders before Vulkan 1.4 (Ubuntu 24.04's 1.3.275)
  * do not export vkCmdPushDescriptorSet, and a 1.3 driver has only the KHR one.
- * The NDK's 1.3 stub exports neither and spells the layout flag with the KHR
- * name, so on Android the pointer is KHR-typed and the flag aliased. */
-#if defined(__ANDROID__) && !defined(VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT)
-#define VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT \
-        VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR
+ * Android runs the KHR extension entry point (stock Adreno 6xx drivers are
+ * Vulkan 1.1). */
+#ifdef __ANDROID__
 #define SSX3_VK_PUSH_DESC_EXT 1
 static PFN_vkCmdPushDescriptorSetKHR vkr_push_desc;
+/* src/android/vk_driver.c resolves the custom driver's vkGetInstanceProcAddr;
+ * weak so a build without it falls back to the system loader. */
+extern void *ssx3_vk_custom_proc(void) __attribute__((weak));
 #else
 static PFN_vkCmdPushDescriptorSet vkr_push_desc;
 #endif
@@ -121,9 +123,13 @@ unsigned g_vkr_tex_made;
 #define VKR_FRAMES 2                    /* frames in flight */
 #endif
 #define VKR_SPEC_WORDS 39               /* xbox.frag SPEC + S0..S37 */
-#define VKR_PIPE_WORDS 9                /* key words before the specialization */
+#define VKR_PIPE_WORDS 10               /* 0..7 draw state, 8 baked depth/stencil, 9 vertex program */
+#define VKR_PIPE_DS_WORD 8              /* key[8]: the baked depth/stencil state */
 #define VKR_PIPE_INDEX 8192
 #define VKR_DSET_MAX 8192               /* texture tuples cached per frame */
+
+/* The preload list's records are whole pipeline keys (vkr_pipekeys.h). */
+typedef char vkr_pipe_key_words_match[(VKR_PIPE_WORDS + VKR_SPEC_WORDS) == VKR_PIPEKEY_WORDS ? 1 : -1];
 
 struct VkrTex {
     uint64_t key;
@@ -173,6 +179,7 @@ typedef struct {
     uint32_t nq;
     int qreset;
     uint32_t npass, ndraw, ndraw_vsh, nidx_tot; /* counters in the frame */
+    uint32_t sw_mark;               /* profiler mark of the offscreen switch */
     struct VkrProfDraw *meta;
     /* Ordinary descriptor sets, where push descriptors are not available: one
      * pool, one cache per frame in flight, so a set is only rewritten after
@@ -194,10 +201,70 @@ typedef struct VkrProfDraw {
     uint32_t nidx, topo, vsh, blend, src, dst, eq, mask, stages, final0, alpha;
     uint32_t tw[2], th[2], scw, sch;
     float psize;
+    uint32_t tag;                   /* >0: a named mark (prof_mark_at) */
 } VkrProfDraw;
 #define VKR_PROF_MAX 8192
 
 #define VKR_SHARED 20            /* at most: 4, or 20 for frames above 60 (RECOMP_FPS) */
+
+/* Swapchain present (Android): the finished frame is blitted into a window
+ * swapchain image (gamma LUT in the fragment shader) with the 2D overlays
+ * (touch pad triangles, port screens) drawn over it, and vkQueuePresentKHR
+ * shows it. The full-frame CPU readback, its gamma pass and the SDL texture
+ * upload then do not happen. */
+#define VKR_PRES_MAXIMG 8
+typedef struct VkrPres {
+    int ok;                         /* surface + swapchain live */
+    int inited;                     /* shaders/layouts/samplers made */
+    int want_ok;                    /* the instance has the surface extensions */
+    VkSurfaceKHR surf;
+    void *window;                   /* ANativeWindow* the swapchain draws to */
+    uint32_t win_w, win_h;          /* the window size it was built for */
+    VkSwapchainKHR sc;
+    VkFormat fmt;
+    VkExtent2D ext;
+    uint32_t nimg;
+    VkImage img[VKR_PRES_MAXIMG];
+    VkImageView view[VKR_PRES_MAXIMG];
+    VkFramebuffer fb[VKR_PRES_MAXIMG];
+    VkRenderPass rp;
+    VkRenderPass rp_dc;             /* the same with loadOp DONT_CARE (no clear) */
+    VkFramebuffer fb_dc[VKR_PRES_MAXIMG];
+    VkSemaphore acq[VKR_FRAMES], done[VKR_FRAMES];
+    int cur_img;                    /* the image acquired for the frame being recorded; -1 none */
+    int acq_wait;                   /* acq[slot] was signalled: the submit waits it */
+    VkDescriptorSetLayout blit_dsl, ovl_dsl;
+    VkPipelineLayout blit_pl, ovl_pl;
+    VkPipeline pipe_blit, pipe_ovl;
+    VkShaderModule vs_blit, fs_blit, vs_ovl, fs_ovl;
+    VkSampler samp_lin, samp_near;
+    VkImage lut; VkDeviceMemory lut_mem; VkImageView lut_view;
+    VkImage otex; VkDeviceMemory otex_mem; VkImageView otex_view; uint32_t otex_w, otex_h;
+    VkImage ui; VkDeviceMemory ui_mem; VkImageView ui_view; uint32_t ui_w, ui_h;
+    int stale;                      /* swapchain out of date: rebuild at the next flip */
+    int lut_ok;                     /* a ramp has been uploaded */
+    int otex_first, ui_first;       /* the image was just made: its first upload starts UNDEFINED */
+    VkDescriptorPool dpool;         /* the non-push-descriptor path */
+    VkDescriptorSet blit_set[VKR_FRAMES], disc_set[VKR_FRAMES], ui_set[VKR_FRAMES];
+    /* cross-thread: the window thread posts overlays and the gamma ramp; the
+     * next flip takes them */
+    pthread_mutex_t lock;
+    VkrOvlVert *pv_tex; int pv_ntex;
+    VkrOvlVert *pv_sol; int pv_nsol;
+    uint32_t *pv_ui; uint32_t pv_uw, pv_uh; int pv_ui_on;
+    uint32_t *pv_otex; uint32_t pv_ow, pv_oh; int pv_otex_new;
+    uint32_t pv_lut[256]; int pv_lut_new;
+    /* The render thread's snapshot of the last posted overlays: drawn on every
+     * frame (the window thread only posts changes, the compositor shows every
+     * swapchain image). */
+    VkrOvlVert *tk_tex; int tk_ntex;
+    VkrOvlVert *tk_sol; int tk_nsol;
+    uint32_t *tk_ui; uint32_t tk_uw, tk_uh;
+    uint32_t *tk_otex; uint32_t tk_ow, tk_oh;
+    uint32_t tk_lut[256]; int tk_lut_new, tk_otex_new, tk_ui_new;
+    unsigned long pv_gen, tk_gen;
+} VkrPres;
+
 struct VkrContext {
     /* Frames shared with the window's D3D11 presenter (Windows, see
      * gpu_present.c): the finished frame is copied into one of these on the
@@ -231,11 +298,13 @@ struct VkrContext {
     VkDevice dev;
     VkQueue queue;
     uint32_t qfam;
+    VkrPres *pres;                  /* swapchain present (Android), NULL until attached */
     VkCommandPool pool;
     VkrFrame fr[VKR_FRAMES];
     int cur;                        /* the frame being recorded */
     pthread_mutex_t lock;           /* fr[].busy */
     pthread_cond_t freed;
+    pthread_mutex_t pipe_lock;      /* pipes[] and pipe_index[] */
     uint32_t tex_gen;               /* bumped when every texture is freed */
     volatile int purge_req;         /* vkr_tex_purge: free them all at the next flip */
     uint32_t up_tex, up_hd, up_draw;  /* this frame's staging bytes by kind (overflow report) */
@@ -251,6 +320,17 @@ struct VkrContext {
     pthread_mutex_t pc_lock;        /* pcache is externally synchronised */
     int pcache_dirty;               /* pipelines since the last save */
     double pcache_saved_at;
+    /* Pipeline-key preload list (vkr_pipekeys.c): every created pipeline's
+     * key is appended to plist_path; with a warm driver cache the listed
+     * keys are built in the background at startup (preload_start). */
+    char plist_path[112];
+    uint32_t *pl_keys;              /* keys listed so far (loaded + recorded) */
+    int npl_keys, cappl_keys;
+    int plist_bad;                  /* plist_path could not be written */
+    int pcache_warm;                /* the loaded driver cache had data */
+    int pl_started, pl_quit, pl_done;
+    pthread_mutex_t pl_lock;
+    pthread_cond_t pl_cond;
 
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
@@ -279,6 +359,12 @@ struct VkrContext {
     volatile int pipe_cache_built;
     int pipe_cache_saved;
     int spec, spec_sync;                /* RECOMP_VKR_SPEC (default 1), RECOMP_VKR_SPEC_SYNC */
+    int frag_spv;                       /* RECOMP_VKR_FRAG_SPV: generated combiner shaders */
+    /* A guest vertex program becomes its own SPIR-V module (vsh_spv.c); the
+     * key's program word selects it, 0 keeps xbox_vsh.vert's interpreter. */
+    struct { uint32_t hash; VkShaderModule m; } vsjit[64];
+    volatile int nvsjit;
+    int vsh_spv;                        /* RECOMP_VSH_SPV */
     pthread_mutex_t pj_lock;
     pthread_cond_t pj_cond;
     struct PipeEntry *pj_head, *pj_tail;
@@ -377,6 +463,7 @@ struct VkrContext {
      * eight entries overflowed and left vkr_draw recording outside any pass. */
     } rps[32];
     int nrps;
+    pthread_mutex_t rp_lock;        /* rps[]: the preload worker names passes too */
     struct FbCache {
         VkRenderPass rp;
         VkImageView v[2];
@@ -390,6 +477,14 @@ struct VkrContext {
     VkImageView depth_sview;        /* depth only, for sampling (the scene pass) */
     int recording, in_pass;
     int color_valid;
+    /* A flip has ended the previous frame and nothing has touched the main
+     * target since: a full-target colour clear may begin its pass with a
+     * clear instead of loading the last frame's colour and depth. */
+    int frame_fresh;
+    /* RECOMP_VKR_PASSLOG=1: render passes and offscreen target switches per frame */
+    unsigned pass_n, pass_sw, plog_frames, plog_passes, plog_sw;
+    struct { uint32_t w, h; unsigned n; } plog_sws[6];
+    double plog_t0;
 
     /* per-frame upload buffer (alias of fr[cur]) */
     VkBuffer buf;
@@ -409,6 +504,7 @@ struct VkrContext {
     uint8_t last_ub[sizeof ((VkrDrawState *)0)->u];
     /* RECOMP_VKR_GPUPROF=<ms> */
     double prof_thr, ts_period;
+    int prof_max;                   /* frames logged with their top draws (60) */
     unsigned prof_said;
     int prof_frame;                 /* RECOMP_VKR_GPUPROF_FRAME=1: frame start/end only */
     float vsh_consts[192][4];
@@ -492,6 +588,14 @@ static void pcache_name(const VkPhysicalDeviceProperties *p, char *out, size_t n
              p->driverVersion, VKR_PCACHE_VERSION);
 }
 
+/* The pipeline-key list beside the driver cache: same device and driver key,
+ * so a driver update starts both from scratch. */
+static void plist_name(const VkPhysicalDeviceProperties *p, char *out, size_t n)
+{
+    snprintf(out, n, "vkr_pipe_keys_%04x_%04x_%u_v%d.bin", p->vendorID, p->deviceID,
+             p->driverVersion, (int)VKR_PIPEKEY_VERSION);
+}
+
 /* Load the blob for this device and driver, if one was saved. A corrupt or
  * foreign blob is ignored: the driver validates it and starts empty. */
 static void pcache_open(VkrContext *c, const VkPhysicalDeviceProperties *p)
@@ -527,9 +631,15 @@ static void pcache_open(VkrContext *c, const VkPhysicalDeviceProperties *p)
         if (vkCreatePipelineCache(c->dev, &ci, NULL, &c->pcache) != VK_SUCCESS)
             c->pcache = VK_NULL_HANDLE;
     }
+    c->pcache_warm = c->pcache != VK_NULL_HANDLE && ci.initialDataSize > 0;
     free(blob);
     c->pcache_saved_at = vkr_now_ms();
     fprintf(stderr, "[VKR] pipeline cache %s: %ld bytes\n", name, len);
+    plist_name(p, c->plist_path, sizeof c->plist_path);
+    c->npl_keys = c->cappl_keys = vkr_pipekey_load(c->plist_path, &c->pl_keys);
+    if (c->npl_keys > 0)
+        fprintf(stderr, "[VKR] pipeline key list: %d keys (%s)\n", c->npl_keys,
+                c->plist_path);
 }
 
 /* Write it back through a temporary file, so a kill mid-write cannot leave a
@@ -575,6 +685,49 @@ static void pcache_save_locked(VkrContext *c)
         c->pcache_dirty = 0;
         c->pcache_saved_at = vkr_now_ms();
     }
+}
+
+/* Record a created pipeline's key in the preload list, once per key. Called
+ * after creation from the render thread and from pipe_worker; pc_lock guards
+ * the in-memory list and the file append. */
+static void preload_record(VkrContext *c, const uint32_t *key)
+{
+    uint32_t *nk;
+    int i;
+
+    if (!c->plist_path[0])
+        return;
+    pthread_mutex_lock(&c->pc_lock);
+    for (i = 0; i < c->npl_keys; i++)
+        if (!memcmp(c->pl_keys + (size_t)i * VKR_PIPEKEY_WORDS, key,
+                    VKR_PIPEKEY_WORDS * sizeof *key)) {
+            pthread_mutex_unlock(&c->pc_lock);
+            return;
+        }
+    if (c->npl_keys >= VKR_PIPEKEY_MAX) {
+        pthread_mutex_unlock(&c->pc_lock);
+        return;
+    }
+    if (c->npl_keys == c->cappl_keys) {
+        int cap = c->cappl_keys ? c->cappl_keys * 2 : 64;
+        if (cap > VKR_PIPEKEY_MAX)
+            cap = VKR_PIPEKEY_MAX;
+        nk = (uint32_t *)realloc(c->pl_keys, (size_t)cap * VKR_PIPEKEY_WORDS * sizeof *nk);
+        if (!nk) {
+            pthread_mutex_unlock(&c->pc_lock);
+            return;
+        }
+        c->pl_keys = nk;
+        c->cappl_keys = cap;
+    }
+    memcpy(c->pl_keys + (size_t)c->npl_keys * VKR_PIPEKEY_WORDS, key,
+           VKR_PIPEKEY_WORDS * sizeof *key);
+    c->npl_keys++;
+    if (!vkr_pipekey_append(c->plist_path, key) && !c->plist_bad) {
+        c->plist_bad = 1;
+        fprintf(stderr, "[VKR] preload list: cannot write %s\n", c->plist_path);
+    }
+    pthread_mutex_unlock(&c->pc_lock);
 }
 
 #ifdef __ANDROID__
@@ -628,11 +781,15 @@ static void *pipe_stall_watch(void *arg)
 static void pipe_stall_arm(void)
 {
     static int armed;
+    static pthread_mutex_t arm_lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_t th;
     const char *e;
 
-    if (armed)
+    pthread_mutex_lock(&arm_lock);
+    if (armed) {
+        pthread_mutex_unlock(&arm_lock);
         return;
+    }
     armed = 1;
     e = getenv("RECOMP_GPU_STALL_S");
     if (e && atoi(e) > 0)
@@ -641,6 +798,7 @@ static void pipe_stall_arm(void)
     s_frame_ms = vkr_now_ms();          /* the boot's first frame is not a stall */
     if (pthread_create(&th, NULL, pipe_stall_watch, NULL) == 0)
         pthread_detach(th);
+    pthread_mutex_unlock(&arm_lock);
 }
 #else
 static void pipe_stall_arm(void) {}
@@ -701,6 +859,11 @@ static void report_write(const char *path, const char *vulkan, const char *devic
     if (vulkan) fprintf(f, "vulkan=%s\n", vulkan);
     if (device) fprintf(f, "device=%s\n", device);
     if (why) fprintf(f, "why=%s\n", why);
+    {
+        const char *d = getenv("RECOMP_VK_DRIVER");
+        if (d && *d && strcmp(d, "system"))
+            fprintf(f, "driver=%s\n", d);
+    }
     fclose(f);
 }
 
@@ -997,6 +1160,17 @@ static int make_layout(VkrContext *c)
         c->spec = !(e && *e == '0');
         /* RECOMP_VKR_SPEC_SYNC=1: compile them on the spot (the draw waits) */
         c->spec_sync = getenv("RECOMP_VKR_SPEC_SYNC") != NULL;
+        /* Generated combiner shaders (frag_spv.c): a SPIR-V module per state,
+         * no specialization constants, in place of the interpreter module.
+         * Needs the spec words. The env var overrides the GPU profile. */
+        e = getenv("RECOMP_VKR_FRAG_SPV");
+        if (e)
+            c->frag_spv = *e != '0';
+        if (c->frag_spv)
+            c->spec = 1;
+        e = getenv("RECOMP_VSH_SPV");
+        if (e)
+            c->vsh_spv = *e != '0';
     }
     c->fs = shader(c, xbox_frag_spv, xbox_frag_spv_len);
     c->fs_wdepth = shader(c, xbox_frag_wdepth_spv, xbox_frag_wdepth_spv_len);
@@ -1298,6 +1472,41 @@ static uint32_t ds_key_word(const VkrDrawState *st, int has_stencil)
          | (son ? (uint32_t)stencil_op(st->stencil_zfail) : 0u) << 15;
 }
 
+/* A guest vertex program as a SPIR-V module of its own (vsh_spv.c): the
+ * interpreter in xbox_vsh.vert loops over the program in an SSBO for every
+ * vertex, which mobile TBDR parts spill. Returns the key's program word (the
+ * hash) or 0 (the interpreter) when it cannot build. Render thread only. */
+static uint32_t vsh_jit_module(VkrContext *c, const uint32_t *prog, uint32_t nins,
+                               uint32_t hash)
+{
+    VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    VkShaderModule m = VK_NULL_HANDLE;
+    size_t words = 0;
+    uint32_t *spv;
+    int i;
+
+    if (!c->vsh_spv || c->hf_k > 1)       /* the blend in xbox_vsh.vert is not in the module */
+        return 0;
+    for (i = 0; i < c->nvsjit; i++)
+        if (c->vsjit[i].hash == hash)
+            return hash;
+    if (!prog || !nins || c->nvsjit >= (int)(sizeof c->vsjit / sizeof c->vsjit[0]))
+        return 0;
+    if (!(spv = vsh_spv_compile(prog, nins, &words)))
+        return 0;
+    ci.codeSize = words * 4;
+    ci.pCode = spv;
+    if (vkCreateShaderModule(c->dev, &ci, NULL, &m) != VK_SUCCESS)
+        m = VK_NULL_HANDLE;
+    free(spv);
+    if (!m)
+        return 0;
+    c->vsjit[c->nvsjit].m = m;            /* module first, then hash, then publish the count */
+    c->vsjit[c->nvsjit].hash = hash;
+    c->nvsjit++;
+    return hash;
+}
+
 /* The pipeline for a key (get_pipeline). */
 static VkPipeline create_pipeline(VkrContext *c, const uint32_t *key)
 {
@@ -1327,14 +1536,48 @@ static VkPipeline create_pipeline(VkrContext *c, const uint32_t *key)
     VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     VkGraphicsPipelineCreateInfo pi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     VkPipeline pipe;
+    VkShaderModule gen_fs = VK_NULL_HANDLE;
     int blend = (int)key[0], gpu_vsh = (int)key[5], w_buffer = (int)(key[7] & 1u), i;
     uint32_t topology = key[6], write_mask = key[4];
 
-    stg[0].module = gpu_vsh >= 2 ? c->vsh_jit[gpu_vsh - 2].mod
-                  : (gpu_vsh ? c->vs_vsh : c->vs);
+    stg[0].module = gpu_vsh ? c->vs_vsh : c->vs;
+    if (gpu_vsh && key[9]) {
+        VkShaderModule vm = VK_NULL_HANDLE;
+        for (i = 0; i < c->nvsjit; i++)
+            if (c->vsjit[i].hash == key[9]) { vm = c->vsjit[i].m; break; }
+        if (!vm)
+            return VK_NULL_HANDLE;
+        stg[0].module = vm;
+    }
     stg[1].module = w_buffer ? c->fs_wdepth : c->fs;
     if (key[7] & 16u)
         stg[1].module = c->fs_tags[w_buffer];
+    if (c->frag_spv && key[VKR_PIPE_WORDS]) {
+        /* The combiner state as a generated module (frag_spv.c) instead of
+         * the interpreter with specialization constants. */
+        size_t nw = 0;
+        uint32_t *spv;
+        unsigned fv = (w_buffer ? FRAG_SPV_WDEPTH : 0u)
+                    | ((key[7] & 16u) ? FRAG_SPV_TAGS : 0u)
+                    | ((key[7] >> 8) <= 1u ? FRAG_SPV_ONE_SAMPLE : 0u);
+        VkShaderModuleCreateInfo sci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+
+        if (!(spv = frag_spv_compile(key + VKR_PIPE_WORDS, fv, &nw))) {
+            fprintf(stderr, "[VKR] frag_spv: compile failed (rc_seen %u control %08X)\n",
+                    key[VKR_PIPE_WORDS + 37], key[VKR_PIPE_WORDS + 35]);
+            return VK_NULL_HANDLE;
+        }
+        sci.codeSize = nw * sizeof spv[0];
+        sci.pCode = spv;
+        if (vkCreateShaderModule(c->dev, &sci, NULL, &gen_fs) != VK_SUCCESS)
+            gen_fs = VK_NULL_HANDLE;
+        free(spv);
+        if (!gen_fs) {
+            fprintf(stderr, "[VKR] frag_spv: shader module failed\n");
+            return VK_NULL_HANDLE;
+        }
+        stg[1].module = gen_fs;
+    }
     for (i = 0; i < VKR_SPEC_WORDS; i++) {
         sme[i].constantID = (uint32_t)i;
         sme[i].offset = (uint32_t)(i * 4);
@@ -1342,7 +1585,7 @@ static VkPipeline create_pipeline(VkrContext *c, const uint32_t *key)
     }
     spi.mapEntryCount = VKR_SPEC_WORDS; spi.pMapEntries = sme;
     spi.dataSize = VKR_SPEC_WORDS * sizeof key[0]; spi.pData = key + VKR_PIPE_WORDS;
-    stg[1].pSpecializationInfo = &spi;
+    stg[1].pSpecializationInfo = gen_fs ? NULL : &spi;
     for (i = 0; i < 8; i++) {
         at[i].location = (uint32_t)i; at[i].binding = 0;
         at[i].format = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -1363,7 +1606,7 @@ static VkPipeline create_pipeline(VkrContext *c, const uint32_t *key)
     ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
     if (!c->eds) {
         /* the state the draw would set per command, from the key */
-        uint32_t s = key[VKR_PIPE_WORDS - 1];
+        uint32_t s = key[VKR_PIPE_DS_WORD];
 
         ds.depthTestEnable = (s & 1u) ? VK_TRUE : VK_FALSE;
         ds.depthWriteEnable = (s & 2u) ? VK_TRUE : VK_FALSE;
@@ -1426,6 +1669,8 @@ static VkPipeline create_pipeline(VkrContext *c, const uint32_t *key)
     if (c->legacy ? !pi.renderPass : 0) {
         fprintf(stderr, "[VKR] pipeline skipped: no render pass for format %u depth %u\n",
                 (unsigned)cf, (unsigned)c->depth_fmt);
+        if (gen_fs)
+            vkDestroyShaderModule(c->dev, gen_fs, NULL);
         return 0;
     }
     if (!c->legacy)
@@ -1470,6 +1715,8 @@ static VkPipeline create_pipeline(VkrContext *c, const uint32_t *key)
                         (unsigned)d0.depthCompareOp, (unsigned)d0.stencilTestEnable,
                         (void *)pi.renderPass, (void *)pi.layout);
                 (void)c0;
+                if (gen_fs)
+                    vkDestroyShaderModule(c->dev, gen_fs, NULL);
                 return VK_NULL_HANDLE;
             }
         }
@@ -1489,6 +1736,8 @@ static VkPipeline create_pipeline(VkrContext *c, const uint32_t *key)
                     key[VKR_PIPE_WORDS], key[VKR_PIPE_WORDS + 35] & 255u, gap);
         }
     }
+    if (gen_fs)
+        vkDestroyShaderModule(c->dev, gen_fs, NULL);
     return pipe;
 }
 
@@ -1511,6 +1760,8 @@ static void *pipe_worker(void *arg)
             c->pj_tail = NULL;
         pthread_mutex_unlock(&c->pj_lock);
         p = create_pipeline(c, e->key);
+        if (p)
+            preload_record(c, e->key);
         pthread_mutex_lock(&c->pj_lock);
         e->built = p;
         e->next_job = e;                /* done, even if it failed */
@@ -1521,64 +1772,115 @@ static void *pipe_worker(void *arg)
     return NULL;
 }
 
-/* The entry for a key, made (and its pipeline created or queued) on a miss. */
-static struct PipeEntry *pipe_entry(VkrContext *c, const uint32_t *key)
+/* Look a key up in the pipeline table; *slot is where a new entry goes.
+ * The caller holds pipe_lock. */
+static struct PipeEntry *pipe_lookup_locked(VkrContext *c, const uint32_t *key,
+                                            uint32_t *slot)
 {
-    struct PipeEntry *e;
-    uint32_t slot;
-    for (slot = pipe_hash(key) % VKR_PIPE_INDEX; c->pipe_index[slot]; slot = (slot + 1) % VKR_PIPE_INDEX)
-        if (!memcmp(c->pipes[c->pipe_index[slot] - 1]->key, key, sizeof e->key))
-            return c->pipes[c->pipe_index[slot] - 1];
+    uint32_t s;
+
+    for (s = pipe_hash(key) % VKR_PIPE_INDEX; c->pipe_index[s];
+         s = (s + 1) % VKR_PIPE_INDEX)
+        if (!memcmp(c->pipes[c->pipe_index[s] - 1]->key, key,
+                    (VKR_PIPE_WORDS + VKR_SPEC_WORDS) * sizeof key[0])) {
+            if (slot)
+                *slot = s;
+            return c->pipes[c->pipe_index[s] - 1];
+        }
+    if (slot)
+        *slot = s;
+    return NULL;
+}
+
+/* Make room for one more entry. The caller holds pipe_lock. */
+static int pipe_room_locked(VkrContext *c)
+{
     if (c->npipes >= VKR_PIPE_INDEX / 2) {
         fprintf(stderr, "[VKR] pipeline cache full\n");
-        return NULL;
+        return 0;
     }
     if (c->npipes == c->cappipes) {
         struct PipeEntry **np;
         int cap = c->cappipes ? c->cappipes * 2 : 256;
         if (!(np = (struct PipeEntry **)realloc(c->pipes, (size_t)cap * sizeof *np)))
-            return NULL;
+            return 0;
         c->pipes = np;
         c->cappipes = cap;
     }
-    if (!(e = (struct PipeEntry *)calloc(1, sizeof *e)))
+    return 1;
+}
+
+/* Insert `e` at `slot`. The caller holds pipe_lock. */
+static void pipe_insert_locked(VkrContext *c, struct PipeEntry *e, uint32_t slot)
+{
+    c->pipes[c->npipes] = e;
+    c->pipe_index[slot] = ++c->npipes;
+}
+
+/* The entry for a key, made (and its pipeline created or queued) on a miss.
+ * The entry goes into the table before anything is built, so the preload
+ * thread (which only inserts finished pipelines) cannot take the key behind
+ * the render thread's back. */
+static struct PipeEntry *pipe_entry(VkrContext *c, const uint32_t *key)
+{
+    struct PipeEntry *e;
+    uint32_t slot;
+
+    pthread_mutex_lock(&c->pipe_lock);
+    e = pipe_lookup_locked(c, key, &slot);
+    if (e) {
+        pthread_mutex_unlock(&c->pipe_lock);
+        return e;
+    }
+    if (!pipe_room_locked(c) || !(e = (struct PipeEntry *)calloc(1, sizeof *e))) {
+        pthread_mutex_unlock(&c->pipe_lock);
         return NULL;
+    }
     memcpy(e->key, key, sizeof e->key);
-    if (!key[VKR_PIPE_WORDS] || c->spec_sync) {
+    pipe_insert_locked(c, e, slot);
+    pthread_mutex_unlock(&c->pipe_lock);
+    if (!key[VKR_PIPE_WORDS] || c->spec_sync || c->frag_spv) {
         e->pipe = create_pipeline(c, key);
+        if (e->pipe)
+            preload_record(c, key);
     } else {
+        int no_worker = 0;
         if (!c->pj_started) {
             pthread_t th;
             pthread_mutex_init(&c->pj_lock, NULL);
             pthread_cond_init(&c->pj_cond, NULL);
             if (pthread_create(&th, NULL, pipe_worker, c) != 0) {
                 c->spec_sync = 1;
-                e->pipe = create_pipeline(c, key);
-                goto add;
+                no_worker = 1;
+            } else {
+                pthread_detach(th);
+                c->pj_started = 1;
             }
-            pthread_detach(th);
-            c->pj_started = 1;
         }
-        pthread_mutex_lock(&c->pj_lock);
-        if (c->pj_tail)
-            c->pj_tail->next_job = e;
-        else
-            c->pj_head = e;
-        c->pj_tail = e;
-        e->pending = 1;
-        pthread_cond_signal(&c->pj_cond);
-        pthread_mutex_unlock(&c->pj_lock);
+        if (no_worker) {
+            e->pipe = create_pipeline(c, key);
+            if (e->pipe)
+                preload_record(c, key);
+        } else {
+            pthread_mutex_lock(&c->pj_lock);
+            if (c->pj_tail)
+                c->pj_tail->next_job = e;
+            else
+                c->pj_head = e;
+            c->pj_tail = e;
+            e->pending = 1;
+            pthread_cond_signal(&c->pj_cond);
+            pthread_mutex_unlock(&c->pj_lock);
+        }
     }
-add:
-    c->pipes[c->npipes] = e;
-    c->pipe_index[slot] = ++c->npipes;
     return e;
 }
 
 /* Pipeline for one blend/write-mask/combiner combination (depth state is
  * dynamic): the specialized one once it is compiled, until then (or if it
  * failed) the interpreting one. */
-static VkPipeline get_pipeline(VkrContext *c, const VkrDrawState *st, int gpu_vsh)
+static VkPipeline get_pipeline(VkrContext *c, const VkrDrawState *st, int gpu_vsh,
+                               uint32_t prog_word)
 {
     uint32_t key[VKR_PIPE_WORDS + VKR_SPEC_WORDS];
     struct PipeEntry *e;
@@ -1598,7 +1900,8 @@ static VkPipeline get_pipeline(VkrContext *c, const VkrDrawState *st, int gpu_vs
             key[7] |= 32u;
     }
     /* depth/stencil is a key word only where it has to be baked */
-    key[VKR_PIPE_WORDS - 1] = c->eds ? 0 : ds_key_word(st, c->has_stencil);
+    key[8] = c->eds ? 0 : ds_key_word(st, c->has_stencil);
+    key[9] = prog_word;
     spec_words(c, st, key + VKR_PIPE_WORDS);
     if (!(e = pipe_entry(c, key)))
         return VK_NULL_HANDLE;
@@ -1610,11 +1913,166 @@ static VkPipeline get_pipeline(VkrContext *c, const VkrDrawState *st, int gpu_vs
         }
         pthread_mutex_unlock(&c->pj_lock);
     }
-    if ((p = e->pipe) || !key[VKR_PIPE_WORDS])
+    if ((p = e->pipe) || !key[VKR_PIPE_WORDS] || c->frag_spv)
         return p;
     memset(key + VKR_PIPE_WORDS, 0, VKR_SPEC_WORDS * sizeof key[0]);
     e = pipe_entry(c, key);
     return e ? e->pipe : VK_NULL_HANDLE;
+}
+
+/* ---- pipeline-key preload list ----------------------------------------
+ * Every created pipeline's key is appended to the list beside the driver
+ * cache (preload_record). When the driver cache is warm (a later run: on a
+ * first run the compile has to happen wherever it happens anyway), the
+ * listed keys that still match this configuration are built here in the
+ * background, so a race finds finished pipelines instead of compiling them
+ * mid-descent. The render thread's entry in the table wins if both reach
+ * the same key. */
+
+typedef struct {
+    VkrContext *c;
+    uint32_t   *keys;
+    int         n;
+} PreloadJob;
+
+static void *pipe_preload_worker(void *arg)
+{
+    PreloadJob *job = (PreloadJob *)arg;
+    VkrContext *c = job->c;
+    int i, built = 0, skipped = 0, stopped = 0;
+    double t0 = vkr_now_ms();
+
+    for (i = 0; i < job->n; i++) {
+        const uint32_t *key = job->keys + (size_t)i * VKR_PIPEKEY_WORDS;
+        struct PipeEntry *e;
+        VkPipeline p;
+        uint32_t slot;
+
+        pthread_mutex_lock(&c->pl_lock);
+        stopped = c->pl_quit;
+        pthread_mutex_unlock(&c->pl_lock);
+        if (stopped)
+            break;
+        pthread_mutex_lock(&c->pipe_lock);
+        if (pipe_lookup_locked(c, key, &slot) || c->npipes >= VKR_PIPE_INDEX / 2) {
+            pthread_mutex_unlock(&c->pipe_lock);
+            skipped++;
+            continue;
+        }
+        pthread_mutex_unlock(&c->pipe_lock);
+        p = create_pipeline(c, key);
+        if (!p) {
+            skipped++;
+            continue;
+        }
+        if (!(e = (struct PipeEntry *)calloc(1, sizeof *e))) {
+            vkDestroyPipeline(c->dev, p, NULL);
+            skipped++;
+            continue;
+        }
+        memcpy(e->key, key, sizeof e->key);
+        e->pipe = p;
+        pthread_mutex_lock(&c->pipe_lock);
+        if (!pipe_lookup_locked(c, key, &slot) && pipe_room_locked(c)) {
+            pipe_insert_locked(c, e, slot);
+            pthread_mutex_unlock(&c->pipe_lock);
+            built++;
+            continue;
+        }
+        pthread_mutex_unlock(&c->pipe_lock);
+        vkDestroyPipeline(c->dev, p, NULL);
+        free(e);
+        skipped++;
+    }
+    pthread_mutex_lock(&c->pl_lock);
+    c->pl_done = 1;
+    pthread_cond_broadcast(&c->pl_cond);
+    pthread_mutex_unlock(&c->pl_lock);
+    if (!stopped)
+        fprintf(stderr, "[VKR] preload: %d built, %d skipped of %d listed pipelines in %.0f ms\n",
+                built, skipped, job->n, vkr_now_ms() - t0);
+    free(job->keys);
+    free(job);
+    return NULL;
+}
+
+/* Called once at the end of vkr_create, on the render thread. */
+static void preload_start(VkrContext *c)
+{
+    const char *e = getenv("RECOMP_VKR_PRELOAD");
+    VkrPipeKeyConfig cfg;
+    PreloadJob *job;
+    pthread_t th;
+    uint32_t *keys;
+    int n = 0, i;
+
+    if (e && *e == '0')
+        return;
+    if (!c->pcache_warm) {
+        if (c->npl_keys > 0)
+            fprintf(stderr, "[VKR] preload: skipped, the pipeline cache is cold (%d listed keys)\n",
+                    c->npl_keys);
+        return;
+    }
+    if (c->npl_keys <= 0)
+        return;
+    if (!(keys = (uint32_t *)malloc((size_t)c->npl_keys * VKR_PIPEKEY_WORDS * sizeof *keys)))
+        return;
+    cfg.samples = (unsigned)c->samples;
+    cfg.tags = c->tags;
+    cfg.eds = c->eds;
+    cfg.spec = c->spec;
+    for (i = 0; i < c->npl_keys; i++) {
+        const uint32_t *key = c->pl_keys + (size_t)i * VKR_PIPEKEY_WORDS;
+        int w, dup = 0;
+
+        if (!vkr_pipekey_usable(key, &cfg))
+            continue;
+        for (w = 0; w < n && !dup; w++)
+            dup = !memcmp(keys + (size_t)w * VKR_PIPEKEY_WORDS, key,
+                          VKR_PIPEKEY_WORDS * sizeof *key);
+        if (!dup)
+            memcpy(keys + (size_t)n++ * VKR_PIPEKEY_WORDS, key,
+                   VKR_PIPEKEY_WORDS * sizeof *key);
+    }
+    if (!n) {
+        fprintf(stderr, "[VKR] preload: no listed pipeline matches this configuration (%d listed)\n",
+                c->npl_keys);
+        free(keys);
+        return;
+    }
+    if (c->legacy) {
+        /* pipeline_pass() names a render pass: build the ones these keys
+         * need on this thread before the worker reads the pass cache. */
+        for (i = 0; i < n; i++) {
+            const uint32_t *key = keys + (size_t)i * VKR_PIPEKEY_WORDS;
+            VkSampleCountFlagBits s = (VkSampleCountFlagBits)(key[7] >> 8 ? key[7] >> 8 : 1);
+            if (!pipeline_pass(c, VK_FORMAT_B8G8R8A8_UNORM, c->depth_fmt, s)) {
+                free(keys);
+                return;
+            }
+        }
+    }
+    if (!(job = (PreloadJob *)calloc(1, sizeof *job))) {
+        free(keys);
+        return;
+    }
+    job->c = c;
+    job->keys = keys;
+    job->n = n;
+    pthread_mutex_init(&c->pl_lock, NULL);
+    pthread_cond_init(&c->pl_cond, NULL);
+    if (pthread_create(&th, NULL, pipe_preload_worker, job) != 0) {
+        pthread_mutex_destroy(&c->pl_lock);
+        pthread_cond_destroy(&c->pl_cond);
+        free(keys);
+        free(job);
+        return;
+    }
+    pthread_detach(th);
+    c->pl_started = 1;
+    fprintf(stderr, "[VKR] preload: %d of %d listed pipelines building in the background\n",
+            n, c->npl_keys);
 }
 
 static VkSampler get_sampler(VkrContext *c, uint32_t au, uint32_t av, int linear)
@@ -1810,31 +2268,63 @@ VkrContext *vkr_create(void)
     VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     void *map;
-    int f, push_core;
+    int f, push_core, gpu_tier = 2;
     uint32_t dev_api;
 
     if (!c) return NULL;
     c->bc7 = -1;
     c->tex_mips = -1;
     c->cur_off = -1;
+#ifdef __ANDROID__
+    {
+        void *proc = ssx3_vk_custom_proc ? ssx3_vk_custom_proc() : NULL;
+        if (proc)
+            volkInitializeCustom((PFN_vkGetInstanceProcAddr)proc);
+        else if (volkInitialize() != VK_SUCCESS)
+            goto fail;
+    }
+#else
+    if (volkInitialize() != VK_SUCCESS)
+        goto fail;
+#endif
+    if (!vkCreateInstance) {
+        fprintf(stderr, "[VKR] no vkCreateInstance from the loader\n");
+        goto fail;
+    }
     app.pApplicationName = "ssx3";
     app.apiVersion = VK_API_VERSION_1_3;
 #ifdef __ANDROID__
     {
         /* A 1.1 loader refuses the instance for asking 1.3, so ask for what it
          * has; the physical device below decides which render path runs. */
-        PFN_vkEnumerateInstanceVersion pv = (PFN_vkEnumerateInstanceVersion)
-            vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion");
         uint32_t have = VK_API_VERSION_1_0;
 
-        if (pv && pv(&have) == VK_SUCCESS && have < app.apiVersion)
+        if (vkEnumerateInstanceVersion && vkEnumerateInstanceVersion(&have) == VK_SUCCESS
+                && have < app.apiVersion)
             app.apiVersion = have;
     }
 #else
     app.apiVersion = VK_API_VERSION_1_4;
 #endif
     ii.pApplicationInfo = &app;
+#ifdef __ANDROID__
+    {
+        /* The window present (swapchain) needs these two; a loader without
+         * them still runs offscreen. */
+        static const char *surf_ext[] = {"VK_KHR_surface", "VK_KHR_android_surface"};
+        ii.enabledExtensionCount = 2;
+        ii.ppEnabledExtensionNames = surf_ext;
+        if (vkCreateInstance(&ii, NULL, &c->inst) != VK_SUCCESS) {
+            fprintf(stderr, "[VKR] instance: surface extensions unavailable, no window present\n");
+            ii.enabledExtensionCount = 0;
+            ii.ppEnabledExtensionNames = NULL;
+            if (vkCreateInstance(&ii, NULL, &c->inst) != VK_SUCCESS) goto fail;
+        }
+    }
+#else
     if (vkCreateInstance(&ii, NULL, &c->inst) != VK_SUCCESS) goto fail;
+#endif
+    volkLoadInstance(c->inst);
     if (vkEnumeratePhysicalDevices(c->inst, &n, devs) < 0 || !n) goto fail;
     /* Prefer a real GPU over llvmpipe. */
     c->phys = devs[0];
@@ -1871,24 +2361,30 @@ VkrContext *vkr_create(void)
         }
         fq.pNext = &have;
         vkGetPhysicalDeviceFeatures2(c->phys, &fq);
-        c->legacy = !(dev_api >= VK_API_VERSION_1_3
-                      && have.dynamicRendering && have.synchronization2);
-        if (e && *e)
-            c->legacy = *e != '0';
-        /* NVIDIA packs the driver version 10.8.8.6 bits, others like Vulkan */
-        if (p.vendorID == 0x10DE)
-            fprintf(stderr, "[VKR] device: %s (Vulkan %u.%u, driver %u.%u)%s%s\n", p.deviceName,
-                    VK_VERSION_MAJOR(dev_api), VK_VERSION_MINOR(dev_api),
-                    p.driverVersion >> 22, (p.driverVersion >> 14) & 0xFF,
-                    c->legacy ? ", render pass path" : ", dynamic rendering",
-                    (e && *e) ? " (RECOMP_VK_LEGACY)" : (ea && *ea ? " (RECOMP_VK_API)" : ""));
-        else
-            fprintf(stderr, "[VKR] device: %s (Vulkan %u.%u, driver %u.%u.%u, vendor %04X)%s%s\n",
-                    p.deviceName, VK_VERSION_MAJOR(dev_api), VK_VERSION_MINOR(dev_api),
-                    VK_VERSION_MAJOR(p.driverVersion), VK_VERSION_MINOR(p.driverVersion),
-                    VK_VERSION_PATCH(p.driverVersion), p.vendorID,
-                    c->legacy ? ", render pass path" : ", dynamic rendering",
-                    (e && *e) ? " (RECOMP_VK_LEGACY)" : (ea && *ea ? " (RECOMP_VK_API)" : ""));
+        c->legacy = vkr_use_legacy_path(dev_api, have.dynamicRendering ? 1 : 0,
+                                        have.synchronization2 ? 1 : 0, p.vendorID, e);
+        {
+            const char *why = "";
+            if (e && *e)
+                why = " (RECOMP_VK_LEGACY)";
+            else if (ea && *ea)
+                why = " (RECOMP_VK_API)";
+            else if (p.vendorID == 0x5143u && dev_api >= VK_API_VERSION_1_3
+                     && have.dynamicRendering && have.synchronization2)
+                why = " (Adreno: cached render passes)";
+            /* NVIDIA packs the driver version 10.8.8.6 bits, others like Vulkan */
+            if (p.vendorID == 0x10DE)
+                fprintf(stderr, "[VKR] device: %s (Vulkan %u.%u, driver %u.%u)%s%s\n", p.deviceName,
+                        VK_VERSION_MAJOR(dev_api), VK_VERSION_MINOR(dev_api),
+                        p.driverVersion >> 22, (p.driverVersion >> 14) & 0xFF,
+                        c->legacy ? ", render pass path" : ", dynamic rendering", why);
+            else
+                fprintf(stderr, "[VKR] device: %s (Vulkan %u.%u, driver %u.%u.%u, vendor %04X)%s%s\n",
+                        p.deviceName, VK_VERSION_MAJOR(dev_api), VK_VERSION_MINOR(dev_api),
+                        VK_VERSION_MAJOR(p.driverVersion), VK_VERSION_MINOR(p.driverVersion),
+                        VK_VERSION_PATCH(p.driverVersion), p.vendorID,
+                        c->legacy ? ", render pass path" : ", dynamic rendering", why);
+        }
         snprintf(c->apiver, sizeof c->apiver, "%u.%u", VK_VERSION_MAJOR(dev_api),
                  VK_VERSION_MINOR(p.apiVersion));
         snprintf(c->devname, sizeof c->devname, "%s", p.deviceName);
@@ -1912,6 +2408,11 @@ VkrContext *vkr_create(void)
             }
             fprintf(stderr, "[VKR] profile: %s, tier %d (%s)\n",
                     gp.family, gp.tier, gp.reason);
+            gpu_tier = gp.tier;
+            /* The generated shaders a GPU generation needs (env overrides in
+             * make_layout, which runs after this). */
+            c->frag_spv = gp.frag_spv;
+            c->vsh_spv = gp.vsh_spv;
         }
     }
     vkGetPhysicalDeviceMemoryProperties(c->phys, &c->mem);
@@ -1929,6 +2430,22 @@ VkrContext *vkr_create(void)
         const char *r = getenv("RECOMP_RES");
         double v = r ? atof(r) : 0;
         c->scale = v >= 240 ? (float)(v / 480.0) : (v >= 1.0 && v <= 8.0) ? (float)v : 1.0f;
+        /* RECOMP_RES_AUTO=1 marks the Android launcher's "Panel" choice: its
+         * height is capped by the GPU tier (480 lines on tier 0, 720 on tier
+         * 1). An explicit resolution, or no marker, is left alone. */
+        {
+            const char *a = getenv("RECOMP_RES_AUTO");
+            if (a && *a == '1') {
+                int h = (int)(480.0f * c->scale + 0.5f);
+                int cap = gpu_profile_default_height(gpu_tier, h);
+                if (cap > 0 && cap < h) {
+                    fprintf(stderr, "[VKR] render height %dp capped to %dp (GPU tier %d; "
+                            "RECOMP_RES_AUTO=1, pick a resolution to override)\n",
+                            h, cap, gpu_tier);
+                    c->scale = (float)cap / 480.0f;
+                }
+            }
+        }
         /* RECOMP_ASPECT (main.c, from RECOMP_WIDESCREEN): a target that
          * wide (16:9, 32:9, ...); the game renders that view squeezed into
          * 640x480 (ssx3_overrides.c sub_0024EA13). */
@@ -2087,8 +2604,12 @@ VkrContext *vkr_create(void)
         if (c->eds_ext)
             exts[n_ext++] = "VK_EXT_extended_dynamic_state";
 #ifdef __ANDROID__
-        if (c->has_ahb)
-            exts[n_ext++] = "VK_ANDROID_external_memory_android_hardware_buffer";
+        /* The window swapchain (src/vk/vkr_present_inc.h). */
+        for (k = 0; k < ne; k++)
+            if (!strcmp(ep[k].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+                exts[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+                break;
+            }
 #endif
         for (k = 0; k < ne; k++)
             if (!strcmp(ep[k].extensionName, "VK_KHR_portability_subset")) {
@@ -2102,14 +2623,7 @@ VkrContext *vkr_create(void)
         di.pQueueCreateInfos = &qi;
     }
     if (vkCreateDevice(c->phys, &di, NULL, &c->dev) != VK_SUCCESS) goto fail;
-#ifdef __ANDROID__
-    if (c->has_ahb) {
-        c->pfn_get_ahb_props = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)
-            vkGetDeviceProcAddr(c->dev, "vkGetAndroidHardwareBufferPropertiesANDROID");
-        if (!c->pfn_get_ahb_props) c->has_ahb = 0;
-    }
-    fprintf(stderr, "[VKR] AHardwareBuffer zero-copy: %s\n", c->has_ahb ? "on" : "off");
-#endif
+    volkLoadDevice(c->dev);
     if (c->push_desc) {
 #ifdef SSX3_VK_PUSH_DESC_EXT
         vkr_push_desc = (PFN_vkCmdPushDescriptorSetKHR)
@@ -2198,6 +2712,10 @@ VkrContext *vkr_create(void)
             VkQueryPoolCreateInfo qpi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = VKR_PROF_MAX;
             c->prof_thr = atof(e);
+            c->prof_max = 60;
+            e = getenv("RECOMP_VKR_GPUPROF_MAX");
+            if (e && atoi(e) > 0)
+                c->prof_max = atoi(e);
             c->prof_frame = getenv("RECOMP_VKR_GPUPROF_FRAME") != NULL;
             c->ts_period = pp.limits.timestampPeriod;
             for (f = 0; f < VKR_FRAMES; f++) {
@@ -2234,15 +2752,12 @@ VkrContext *vkr_create(void)
             fprintf(stderr, "[VKR] no depth-stencil format: stencil ignored\n");
     }
     {
-        /* RECOMP_MSAA=0/2/4/8 (default 4): multisampled edges, at most what
-         * the GPU offers for colour, depth and stencil together. */
+        /* RECOMP_MSAA=0/2/4/8 (default off, as the launcher writes it):
+        * multisampled edges, at most what the GPU offers for colour, depth
+        * and stencil together. */
         VkPhysicalDeviceProperties pp;
         const char *e = getenv("RECOMP_MSAA");
-#ifdef __ANDROID__
-        int want = e && *e ? atoi(e) : 1;
-#else
-        int want = e && *e ? atoi(e) : 4;
-#endif
+        int want = e && *e ? atoi(e) : 0;
         VkSampleCountFlags ok;
         vkGetPhysicalDeviceProperties(c->phys, &pp);
         ok = pp.limits.framebufferColorSampleCounts & pp.limits.framebufferDepthSampleCounts
@@ -2259,6 +2774,8 @@ VkrContext *vkr_create(void)
     }
     pthread_mutex_init(&c->lock, NULL);
     pthread_mutex_init(&c->pc_lock, NULL);
+    pthread_mutex_init(&c->pipe_lock, NULL);
+    pthread_mutex_init(&c->rp_lock, NULL);
     pthread_cond_init(&c->freed, NULL);
     use_frame(c, 0);
     if (!make_layout(c)) goto fail;
@@ -2278,9 +2795,11 @@ VkrContext *vkr_create(void)
         if (c->scene)
             fprintf(stderr, "[VKR] rider tags %s\n", c->tags ? "on" : c->dual_src ? "off" : "off (no dualSrcBlend)");
     }
+    preload_start(c);
     return c;
 fail:
     fprintf(stderr, "[VKR] init failed\n");
+    free(c->pl_keys);
     free(c);
     return NULL;
 }
@@ -2500,6 +3019,17 @@ void vkr_destroy(VkrContext *c)
             pthread_cond_wait(&c->pj_cond, &c->pj_lock);
         pthread_mutex_unlock(&c->pj_lock);
     }
+    if (c->pl_started) {
+        pthread_mutex_lock(&c->pl_lock);
+        c->pl_quit = 1;
+        pthread_cond_broadcast(&c->pl_cond);
+        while (!c->pl_done)
+            pthread_cond_wait(&c->pl_cond, &c->pl_lock);
+        pthread_mutex_unlock(&c->pl_lock);
+        pthread_mutex_destroy(&c->pl_lock);
+        pthread_cond_destroy(&c->pl_cond);
+    }
+    free(c->pl_keys);
     for (int i = 0; i < c->npipes; i++) {
         if (c->pipes[i]->pipe)
             vkDestroyPipeline(c->dev, c->pipes[i]->pipe, NULL);
@@ -2550,6 +3080,8 @@ void vkr_destroy(VkrContext *c)
         vkDestroyPipelineCache(c->dev, c->pcache, NULL);
     pthread_mutex_unlock(&c->pc_lock);
     pthread_mutex_destroy(&c->pc_lock);
+    pthread_mutex_destroy(&c->pipe_lock);
+    pthread_mutex_destroy(&c->rp_lock);
     vkDestroyCommandPool(c->dev, c->pool, NULL);
     vkDestroyDevice(c->dev, NULL);
     vkDestroyInstance(c->inst, NULL);
@@ -2605,7 +3137,8 @@ int vkr_set_target(VkrContext *c, uint32_t w, uint32_t h, float zmax)
     c->sc.offset.x = c->sc.offset.y = 0; c->sc.extent.width = c->sw; c->sc.extent.height = c->sh;
     c->gsc[0] = c->gsc[1] = 0; c->gsc[2] = w; c->gsc[3] = h;
     if (!make_image_ms(c, VK_FORMAT_B8G8R8A8_UNORM,
-                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                       | VK_IMAGE_USAGE_SAMPLED_BIT,
                        VK_IMAGE_ASPECT_COLOR_BIT, &c->color, &c->color_mem, &c->color_view,
                        c->sw, c->sh, 1, c->samples))
         return 0;
@@ -2625,7 +3158,8 @@ int vkr_set_target(VkrContext *c, uint32_t w, uint32_t h, float zmax)
     }
     if (c->samples != VK_SAMPLE_COUNT_1_BIT
         && !make_image(c, VK_FORMAT_B8G8R8A8_UNORM,
-                       VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                       | VK_IMAGE_USAGE_SAMPLED_BIT,
                        VK_IMAGE_ASPECT_COLOR_BIT, &c->resolved, &c->resolved_mem,
                        &c->resolved_view, c->sw, c->sh))
         return 0;
@@ -2649,7 +3183,8 @@ int vkr_set_target(VkrContext *c, uint32_t w, uint32_t h, float zmax)
                            | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
                            &c->crt_in, &c->crt_in_mem, &c->crt_in_view, c->sw, c->sh, c->crt_levels)
             || !make_image(c, VK_FORMAT_B8G8R8A8_UNORM,
-                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                           | VK_IMAGE_USAGE_SAMPLED_BIT,
                            VK_IMAGE_ASPECT_COLOR_BIT, &c->crt_out, &c->crt_out_mem,
                            &c->crt_out_view, c->sw, c->sh))
             return 0;
@@ -2762,6 +3297,23 @@ static void prof_mark(VkrContext *c, const VkrDrawState *st, uint32_t nidx, int 
     fr->nq++;
 }
 
+/* Named marks for what has no draw to name it (the frame's tail): printed by
+ * prof_report instead of a draw description. */
+static const char *const s_prof_tags[] = { "", "copy to guest", "present pass", "frame end",
+                                           "present: picture", "present: overlays" };
+static void prof_mark_at(VkrContext *c, uint32_t tag)
+{
+    VkrFrame *fr = &c->fr[c->cur];
+    uint32_t nq = fr->nq;
+    if (c->prof_thr <= 0 || !fr->qreset || !fr->nq)
+        return;
+    if (c->prof_frame && tag != 3)      /* frame start/end only */
+        return;
+    prof_mark(c, NULL, 0, -1);
+    if (fr->nq > nq)
+        fr->meta[nq].tag = tag;
+}
+
 static void prof_report(VkrContext *c, int slot)
 {
     VkrFrame *fr = &c->fr[slot];
@@ -2788,7 +3340,7 @@ static void prof_report(VkrContext *c, int slot)
             sum = mx = 0; nf = passes = 0;
         }
     }
-    if (total < c->prof_thr || c->prof_said >= 60)
+    if (total < c->prof_thr || c->prof_said >= c->prof_max)
         return;
     c->prof_said++;
     for (k = 0; k < 8; k++) top[k] = -1;
@@ -2803,10 +3355,19 @@ static void prof_report(VkrContext *c, int slot)
             }
         }
     }
-    VKRLOG("[GPUPROF] frame GPU %.1f ms, %u draws, target %ux%u; top draws:\n",
-            total, n - 2, c->sw, c->sh);
+    if (fr->sw_mark)
+        VKRLOG("[GPUPROF] frame GPU %.1f ms, %u draws, target %ux%u, offscreen switch at mark %u; top draws:\n",
+                total, n - 2, c->sw, c->sh, fr->sw_mark);
+    else
+        VKRLOG("[GPUPROF] frame GPU %.1f ms, %u draws, target %ux%u; top draws:\n",
+                total, n - 2, c->sw, c->sh);
     for (k = 0; k < 8 && top[k] > 0; k++) {
         const VkrProfDraw *m = &fr->meta[top[k]];
+        if (m->tag && m->tag < sizeof s_prof_tags / sizeof s_prof_tags[0]) {
+            VKRLOG("[GPUPROF]   #%d %.2f ms %s\n", top[k],
+                    (double)(ts[top[k]] - ts[top[k] - 1]) * c->ts_period / 1e6, s_prof_tags[m->tag]);
+            continue;
+        }
         VKRLOG("[GPUPROF]   #%d %.2f ms %s n %u %s blend %u %X/%X eq %X mask %X"
                 " stages %05X final0 %08X alpha %X tex %ux%u %ux%u clip %ux%u psize %.1f\n",
                 top[k], (double)(ts[top[k]] - ts[top[k] - 1]) * c->ts_period / 1e6,
@@ -2846,6 +3407,8 @@ static int begin_cmd(VkrContext *c)
         vkCmdResetQueryPool(c->cmd, c->fr[c->cur].qp, 0, VKR_PROF_MAX);
         c->fr[c->cur].qreset = 1;
         c->fr[c->cur].nq = 0;
+        c->fr[c->cur].npass = 0;
+        c->fr[c->cur].sw_mark = 0;
         prof_mark(c, NULL, 0, -1);
     }
     barrier(c, c->color, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -2864,9 +3427,12 @@ static int begin_cmd(VkrContext *c)
 }
 
 /* The render pass for one attachment set, built on first use. A target
- * re-created at another size reuses it: formats and samples are the key. */
-static VkRenderPass renderpass_for(VkrContext *c, VkFormat cf, VkFormat df,
-                                   VkSampleCountFlagBits samples, int color_only, int load)
+ * re-created at another size reuses it: formats and samples are the key.
+ * Caller holds rp_lock (the preload worker names passes through
+ * pipeline_pass too). */
+static VkRenderPass renderpass_for_locked(VkrContext *c, VkFormat cf, VkFormat df,
+                                          VkSampleCountFlagBits samples, int color_only,
+                                          int load)
 {
     struct RpCache *e;
     VkAttachmentDescription at[2];
@@ -2932,6 +3498,17 @@ static VkRenderPass renderpass_for(VkrContext *c, VkFormat cf, VkFormat df,
     e->color_only = color_only; e->load = load;
     c->nrps++;
     return e->rp;
+}
+
+static VkRenderPass renderpass_for(VkrContext *c, VkFormat cf, VkFormat df,
+                                   VkSampleCountFlagBits samples, int color_only, int load)
+{
+    VkRenderPass rp;
+
+    pthread_mutex_lock(&c->rp_lock);
+    rp = renderpass_for_locked(c, cf, df, samples, color_only, load);
+    pthread_mutex_unlock(&c->rp_lock);
+    return rp;
 }
 
 /* The framebuffer for a pass and its views, on first use. A target change
@@ -3060,6 +3637,7 @@ static void begin_pass(VkrContext *c)
     VkViewport vp = {0, 0, (float)c->sw, (float)c->sh, 0.0f, 1.0f};
     if (c->in_pass) return;
     c->fr[c->cur].npass++;
+    c->pass_n++;
     if (!pass_begin(c, c->color_view, c->depth_view, 0, c->color_valid,
                     c->samples, c->depth_fmt))
         return;
@@ -3117,6 +3695,14 @@ void vkr_clear(VkrContext *c, const float rgba[4], int clear_depth, float depth)
     VkClearAttachment ca[2];
     VkClearRect cr = {c->sc, 0, 1};
     uint32_t n = 1;
+    if (c->frame_fresh && !c->in_pass && c->cur_off < 0 && c->color_valid
+            && c->gsc[0] == 0 && c->gsc[1] == 0 && c->gsc[2] >= c->w && c->gsc[3] >= c->h) {
+        /* The frame's first op is a full-target colour clear: begin its pass
+         * with a clear (begin_pass load=0) instead of loading the last frame's
+         * colour and depth only to overwrite them. */
+        c->color_valid = 0;
+    }
+    c->frame_fresh = 0;
     if (!begin_cmd(c)) return;
     begin_pass(c);
     if (!c->in_pass) return;
@@ -3197,6 +3783,17 @@ int vkr_offscreen_use(VkrContext *c, uint32_t key, uint32_t w, uint32_t h, float
             o = &c->off[i];
     if (c->cur_off >= 0 && o == &c->off[c->cur_off])
         return 1;
+    c->pass_sw++;
+    c->fr[c->cur].sw_mark = c->fr[c->cur].nq;
+    {
+        /* RECOMP_VKR_PASSLOG: which offscreen targets the switches went to */
+        int k;
+        for (k = 0; k < 6; k++) {
+            if (c->plog_sws[k].n && c->plog_sws[k].w == w && c->plog_sws[k].h == h) break;
+            if (!c->plog_sws[k].n) { c->plog_sws[k].w = w; c->plog_sws[k].h = h; break; }
+        }
+        if (k < 6 && c->plog_sws[k].w == w && c->plog_sws[k].h == h) c->plog_sws[k].n++;
+    }
     vkr_offscreen_done(c);
     if (!o) {
         if (c->noff == 8)
@@ -3646,7 +4243,7 @@ int vkr_draw(VkrContext *c, const VkrVertex *v, uint32_t nverts,
     VkDescriptorBufferInfo bi;
     VkWriteDescriptorSet w[2];
 
-    pipe = get_pipeline(c, st, 0);
+    pipe = get_pipeline(c, st, 0, 0);
     if (!pipe) return 0;
     if (!c->white) {
         static const uint32_t white = 0xFFFFFFFFu;
@@ -3654,6 +4251,7 @@ int vkr_draw(VkrContext *c, const VkrVertex *v, uint32_t nverts,
         if (!c->white) return 0;
     }
     buf_room(c, (size_t)nverts * sizeof *v + (size_t)nidx * 4 + sizeof st->u + 512);
+    c->frame_fresh = 0;
     if (!begin_cmd(c)) return 0;
     begin_pass(c);
     if (!c->in_pass) return 0;
@@ -3787,7 +4385,7 @@ int vkr_draw_vsh(VkrContext *c, const float *in, uint32_t nverts, uint32_t nin,
                  const float (*consts)[4], const uint32_t *idx, uint32_t nidx,
                  const VkrDrawState *st)
 {
-    uint32_t vb, ib, ub, end, k, po, co;
+    uint32_t vb, ib, ub, end, k, po, co, pword;
     uint32_t in_bytes = nverts * (nin ? nin : 1) * 16, prog_bytes = nins * 32;
     VkPipeline pipe;
     float pcv[8];
@@ -3796,7 +4394,8 @@ int vkr_draw_vsh(VkrContext *c, const float *in, uint32_t nverts, uint32_t nin,
     VkDescriptorBufferInfo bi, sb;
     VkWriteDescriptorSet w[3];
 
-    pipe = get_pipeline(c, st, get_vsh_jit(c, prog, nins, prog_hash));
+    pword = vsh_jit_module(c, prog, nins, prog_hash);
+    pipe = get_pipeline(c, st, 1, pword);
     if (!pipe) return 0;
     if (!c->white) {
         static const uint32_t white = 0xFFFFFFFFu;
@@ -3808,6 +4407,7 @@ int vkr_draw_vsh(VkrContext *c, const float *in, uint32_t nverts, uint32_t nin,
         buf_room(c, (size_t)in_bytes * (blend ? 2 : 1) + (size_t)nidx * 4 + prog_bytes
                     + sizeof c->vsh_consts * (blend ? 2 : 1) + sizeof st->u + 544);
     }
+    c->frame_fresh = 0;
     if (!begin_cmd(c)) return 0;
     begin_pass(c);
     if (!c->in_pass) return 0;
@@ -3990,6 +4590,11 @@ void vkr_set_aspect(VkrContext *c, float aspect)
  * has to be rebuilt (vkr_set_target) before the next draw. */
 
 /* Internal resolution as a frame height (480 = the guest's own). */
+uint32_t vkr_render_height(VkrContext *c)
+{
+    return c ? (uint32_t)(480.0f * c->scale + 0.5f) : 0;
+}
+
 int vkr_live_height(VkrContext *c, uint32_t height)
 {
     float s = height >= 240 ? (float)height / 480.0f : 1.0f, f;
@@ -4499,15 +5104,20 @@ static int shared_copy_to(VkrContext *c, VkImage src)
     return t;
 }
 
+#include "vkr_present_inc.h"
+
 int vkr_flip_submit(VkrContext *c)
 {
     VkBufferImageCopy cp = {0};
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
     int slot = c->cur;
     VkImage frame;                       /* the finished, single-sample image */
+    int pres_on;
+    c->frame_fresh = 0;
     vkr_offscreen_done(c);               /* the frame is the main target's */
     if (!begin_cmd(c)) return -1;
     frame = c->resolved ? c->resolved : c->color;
+    pres_on = c->pres && c->pres->ok && !c->sh_off && !c->hf_extra;
     if (c->squeeze_all > 0.5f) {
         /* Pillarboxed frame: the bars are black (nothing draws there).
          * The right bar also takes the menus' overscan strip: SSX 3's menu
@@ -4606,7 +5216,7 @@ int vkr_flip_submit(VkrContext *c)
         } else {
 #endif
         int sh_ok = shared_copy(c, slot, out);
-        if ((!sh_ok && !c->hf_extra) || c->want_full) {
+        if (((!sh_ok && !pres_on) && !c->hf_extra) || c->want_full) {
             c->fr[slot].rbh_w = c->sw; c->fr[slot].rbh_h = c->sh;
             vkCmdCopyImageToBuffer(c->cmd, out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    c->fr[slot].rbh, 1, &cp);
@@ -4634,12 +5244,20 @@ int vkr_flip_submit(VkrContext *c)
         }
 #endif
     }
+    prof_mark_at(c, 1);
+    if (pres_on) {
+        VkImage pimg = c->crt_in ? c->crt_out : frame;
+        VkImageView pview = c->crt_in ? c->crt_out_view
+                          : c->resolved ? c->resolved_view : c->color_view;
+        pres_record(c, slot, pimg, pview);
+        prof_mark_at(c, 2);
+    }
     barrier(c, c->color, VK_IMAGE_ASPECT_COLOR_BIT,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-    prof_mark(c, NULL, 0, -1);
+    prof_mark_at(c, 3);
     CK_FRAME(vkEndCommandBuffer(c->cmd), return -1);
     c->recording = 0;
     si.commandBufferCount = 1; si.pCommandBuffers = &c->cmd;
@@ -4667,6 +5285,14 @@ int vkr_flip_submit(VkrContext *c)
 #endif
     c->fr[slot].submit_ms = vkr_now_ms();
     {
+        VkPipelineStageFlags pst = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        if (pres_on && c->pres->cur_img >= 0 && c->pres->acq_wait) {
+            si.waitSemaphoreCount = 1; si.pWaitSemaphores = &c->pres->acq[slot];
+            si.pWaitDstStageMask = &pst;
+            si.signalSemaphoreCount = 1; si.pSignalSemaphores = &c->pres->done[slot];
+        }
+    }
+    {
         VkResult r = vkQueueSubmit(c->queue, 1, &si, c->fence);
         /* VK_TIMEOUT: the shared texture's keyed mutex was not released in
          * 100 ms. Once now and then at start-up (that frame is dropped);
@@ -4680,6 +5306,30 @@ int vkr_flip_submit(VkrContext *c)
         if (r == VK_SUCCESS)
             c->sh_timeouts = 0;
         CK_FRAME(r, return -1);
+    }
+    if (pres_on && c->pres->cur_img >= 0) {
+        VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        VkResult pr;
+        pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &c->pres->done[slot];
+        pi.swapchainCount = 1; pi.pSwapchains = &c->pres->sc;
+        pi.pImageIndices = (uint32_t *)&c->pres->cur_img;
+        pr = vkQueuePresentKHR(c->queue, &pi);
+        if (pr == VK_ERROR_OUT_OF_DATE_KHR)
+            c->pres->stale = 1;
+        else if (pr == VK_SUBOPTIMAL_KHR) {
+            /* The surface's transform differs from the swapchain's (we asked
+             * for IDENTITY on a ROTATE_90 surface): the picture is right, the
+             * compositor does the rotation. Not a reason to rebuild. */
+            static int sub_n;
+            if (sub_n++ == 0)
+                fprintf(stderr, "[VKR] present: suboptimal present (surface transform), kept\n");
+        } else if (pr != VK_SUCCESS)
+            CK_FRAME(pr, (void)0);
+        c->pres->cur_img = -1;
+        c->pres->acq_wait = 0;
+    } else if (c->pres && c->pres->cur_img >= 0) {
+        c->pres->cur_img = -1;
+        c->pres->acq_wait = 0;
     }
     pthread_mutex_lock(&c->lock);
     c->fr[slot].busy = 1;
@@ -4698,6 +5348,35 @@ int vkr_flip_submit(VkrContext *c)
         c->purge_req = 0;
         vkDeviceWaitIdle(c->dev);
         tex_free_all(c);
+    }
+    c->frame_fresh = 1;
+    {
+        /* RECOMP_VKR_PASSLOG=1: how many render passes and offscreen target
+         * switches a frame costs (a tile-based GPU pays for each one). */
+        static int pl = -1;
+        if (pl < 0)
+            pl = getenv("RECOMP_VKR_PASSLOG") != NULL;
+        if (pl) {
+            double now = vkr_now_ms();
+            if (!c->plog_t0) c->plog_t0 = now;
+            c->plog_frames++; c->plog_passes += c->pass_n; c->plog_sw += c->pass_sw;
+            if (now - c->plog_t0 >= 1000.0) {
+                char brk[160];
+                int k, bl = 0;
+                brk[0] = 0;
+                for (k = 0; k < 6 && c->plog_sws[k].n; k++)
+                    bl += snprintf(brk + bl, sizeof brk - (size_t)bl, "%s%ux%u x%d",
+                                   k ? ", " : "", c->plog_sws[k].w, c->plog_sws[k].h, c->plog_sws[k].n);
+                fprintf(stderr, "[VKR] passes/frame %.1f, offscreen switches/frame %.1f (%u frames)%s%s\n",
+                        (double)c->plog_passes / c->plog_frames,
+                        (double)c->plog_sw / c->plog_frames, c->plog_frames,
+                        bl ? "; targets: " : "", brk);
+                memset(c->plog_sws, 0, sizeof c->plog_sws);
+                c->plog_frames = c->plog_passes = c->plog_sw = 0;
+                c->plog_t0 = now;
+            }
+        }
+        c->pass_n = c->pass_sw = 0;
     }
     return slot;
 }

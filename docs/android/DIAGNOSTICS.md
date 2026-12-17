@@ -11,10 +11,13 @@ Files the port writes beside the game data, in
 | `signals.log` | one line per entry into the crash handler: signal, `si_code`, `si_addr`, `pc`, guest `esp` |
 | `crash.txt` | the report the handler writes: signal, registers, fault address, the maps line of `pc` and of the fault, backtrace |
 | `vkr_pipe_<vendor>_<device>_<driver>_v1.bin` | the driver's pipeline cache for this device and driver. Safe to delete; it rebuilds over the first few minutes |
+| `vkr_pipe_keys_<vendor>_<device>_<driver>_v1.bin` | the pipeline keys seen so far; with a warm driver cache they are built in the background at startup (`[VKR] preload:` lines). Safe to delete with the cache |
 
 `signals.log` exists because the report is written once and the signal is
 re-raised: by then the thread can be anywhere, so the report can describe the
-second entry while the first was the fault. Read `signals.log` first.
+second entry while the first was the fault. Read `signals.log` first. It is
+capped at 2000 entries per run, whatever the `si_code`: an unclaimed crash
+still gets its full report in `crash.txt` and the tombstone.
 
 The log pump drops the last lines of a dying process, so a run that dies leaves
 the trace files above as the only record. `logcat -s SSX3` has everything the

@@ -5,6 +5,7 @@
  * so the software rasteriser still handles them in guest memory. */
 #include "vkr_thread.h"
 #include "settings.h"
+#include "dynamic_res.h"
 #include "../android/thread_tune.h"
 #include <stddef.h>
 #include <stdio.h>
@@ -79,7 +80,6 @@ static void stats_tick(void)
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void *xbox_GuestToHost(uint32_t va);   /* any mapped guest range (also the web build) */
-extern void xbox_FramebufferPublishImage(const uint32_t *px, uint32_t w, uint32_t h);
 extern void xbox_FramebufferPublishImageVbl(const uint32_t *px, uint32_t w, uint32_t h, double vblank_ms);
 extern int xbox_FramebufferSharedMake(uint32_t w, uint32_t h, void *handles[20], uint8_t luid[8]);
 extern void xbox_FramebufferPublishShared(int tex, uint32_t w, uint32_t h, double vblank_ms);
@@ -95,9 +95,92 @@ extern void xbox_FramebufferPublishAHB(void *ahb, uint32_t w, uint32_t h);
 extern int ssx3_WidescreenNow(void);
 extern int ssx3_InGame(void);
 extern int ssx3_InGameMenuUp(void);
+extern int ssx3_InGameNow(void);                      /* game_state.c */
+extern const char *ssx3_ScreenNow(void);              /* ssx3_overrides.c */
 extern float ssx3_Aspect(void);
 extern void ssx3_SetAspect(float a);
 extern int xbox_FramebufferClientSize(int *w, int *h);
+
+#if defined(__ANDROID__)
+/* Swapchain present (src/vk/vkr_present_inc.h), wired to the toolkit presenter
+ * through video/vk_present.h. */
+static VkrContext *s_vk;          /* defined below (tentative) */
+#include "video/vk_present.h"
+extern void *xbox_FramebufferWindowWait(int *w, int *h, int timeout_ms);
+extern void xbox_FramebufferPresentMode(int vk);
+extern void *xbox_FramebufferNativeWindow(int *w, int *h);
+extern unsigned xbox_FramebufferGammaSerial(void);
+extern unsigned xbox_FramebufferGammaTexels(uint32_t *out256);
+
+static int vk_present_attach_cb(void *win, int w, int h)
+{
+    return s_vk && vkr_present_attach(s_vk, win, (uint32_t)w, (uint32_t)h);
+}
+
+static void vk_present_window_cb(void *win, int w, int h)
+{
+    /* Called on the SDL thread: only noted; be_flip polls the same values on
+     * the render thread and calls vkr_present_window there (it must not race
+     * the renderer's command buffers). */
+    (void)win; (void)w; (void)h;
+}
+
+static void vk_present_frame_size_cb(int *w, int *h)
+{
+    uint32_t sw = 0, sh = 0;
+    if (!s_vk) { *w = *h = 0; return; }
+    vkr_present_target_size(s_vk, &sw, &sh);
+    *w = (int)sw; *h = (int)sh;
+}
+
+static void vk_present_overlay_tex_cb(const uint32_t *rgba, int w, int h)
+{
+    if (s_vk)
+        vkr_present_overlay_tex(s_vk, rgba, w, h);
+}
+
+static void vk_present_overlays_cb(const XbVkOvlVert *tex, int ntex, const XbVkOvlVert *sol,
+                                   int nsol, const uint32_t *ui, int uw, int uh)
+{
+    if (s_vk)
+        vkr_present_overlays(s_vk, (const VkrOvlVert *)tex, ntex, (const VkrOvlVert *)sol, nsol,
+                             ui, uw, uh);
+}
+
+static unsigned vk_present_frames_cb(void)
+{
+    return (unsigned)ssx3_FramesPresented;
+}
+
+static const XbVkPresent s_vk_present = {
+    vk_present_attach_cb, vk_present_window_cb, vk_present_frame_size_cb,
+    vk_present_overlay_tex_cb, vk_present_overlays_cb, vk_present_frames_cb,
+};
+const XbVkPresent *xbox_vk_present = &s_vk_present;
+
+/* The boot handshake: wait for the SDL window, try the swapchain on it, tell
+ * the presenter which path it takes (1 = Vulkan present, no SDL_Renderer). */
+static void vk_present_boot(void)
+{
+    int ww = 0, hh = 0;
+    void *win;
+    int ok = 0;
+    const char *off = getenv("RECOMP_VK_PRESENT");
+
+    if (off && !strcmp(off, "0")) {
+        /* RECOMP_VK_PRESENT=0: the old readback -> SDL_Renderer present (A/B). */
+        xbox_FramebufferPresentMode(0);
+        fprintf(stderr, "[VKR] present: off (RECOMP_VK_PRESENT=0), SDL renderer path\n");
+        return;
+    }
+    win = xbox_FramebufferWindowWait(&ww, &hh, 20000);
+    if (win && s_vk && vkr_present_attach(s_vk, win, (uint32_t)ww, (uint32_t)hh))
+        ok = 1;
+    xbox_FramebufferPresentMode(ok);
+    fprintf(stderr, "[VKR] present: %s\n", ok ? "window swapchain on (no SDL_Renderer)"
+                                               : "window swapchain unavailable, SDL renderer path");
+}
+#endif
 
 _Static_assert(sizeof(VkrVertex) == sizeof(Nv2aVshOutput),
                "VkrVertex must mirror Nv2aVshOutput");
@@ -591,10 +674,20 @@ static void *flip_thread(void *unused)
                         fprintf(stderr, "[VKR] dumped %s: %ux%u\n", path, fw, fh);
                     }
                 }
+                /* One publish per frame: the plain call before the Vbl one (a
+                 * leftover of the v0.2.12 merge) made the presenter
+                 * gamma-copy the whole image a second time on this thread --
+                 * the path a phone's frame rate gives up first
+                 * (docs/android/PERF.md). */
                 xbox_FramebufferPublishImageVbl((const uint32_t *)full, fw, fh, j.vblank_ms);
                 ssx3_FramesPresented++;
                 vkr_frame_published();
                 record_frame(full, fw, fh);
+            } else if (vkr_present_active(s_vk)) {
+                /* The frame went to the window swapchain in vkr_flip_submit:
+                 * the GPU finished it (the fence above), so it is on screen. */
+                ssx3_FramesPresented++;
+                vkr_frame_published();
             }
             if (full && j.shot)
                 mbtest_write(&j, full, fw, fh);
@@ -2195,11 +2288,41 @@ int ssx3_LiveShadowsOn(void)
  * over here from its thread and applied on the render thread at the next
  * flip (live_apply), where the target may be rebuilt. -1 = no change. */
 static volatile LONG s_live_pending;
-static volatile LONG s_live_val[5] = {-1, -1, -1, -1, -1};   /* height, msaa, aniso, mblur x100, crt */
+static volatile LONG s_live_val[6] = {-1, -1, -1, -1, -1, -1};   /* height, msaa, aniso,
+                                                                  * mblur x100, crt,
+                                                                  * dynamic-resolution height */
+
+/* Dynamic resolution (src/dynamic_res.c): while a race runs, the render
+ * height follows the presented frame rate, from the height the renderer
+ * actually chose (RECOMP_RES after the RECOMP_RES_AUTO GPU-tier cap) down to
+ * the configured floor (RECOMP_DYN_RES=1 turns it on). */
+static Ssx3DynRes s_dyn;
+
+static void dynres_init(void)
+{
+    ssx3_DynResInitFromEnv(&s_dyn, vkr_render_height(s_vk));
+    if (s_dyn.cfg.enabled)
+        fprintf(stderr, "[DYN] dynamic resolution on: max %u lines, target %.0f FPS, "
+                "min %.0f%%, hold %.0f s\n", s_dyn.cfg.max_height, s_dyn.cfg.target_fps,
+                s_dyn.cfg.min_percent, s_dyn.cfg.hold_ms / 1000.0);
+}
+
+/* Only a running race is measured: loading, the briefing, the pause menu,
+ * results and every frontend screen are excluded (ssx3_ScreenNow says "in
+ * game" only while ingame with no in-game screen up). */
+static int dynres_measurable(void)
+{
+    const char *scr;
+
+    if (!ssx3_InGameNow() || ssx3_InGameMenuUp())
+        return 0;
+    scr = ssx3_ScreenNow();
+    return scr && !strcmp(scr, "in game");
+}
 
 void ssx3_LiveRender(int what, int value)
 {
-    if (what < 0 || what >= 5)
+    if (what < 0 || what >= 6)
         return;
     InterlockedExchange(&s_live_val[what], value);
     InterlockedExchange(&s_live_pending, 1);
@@ -2211,7 +2334,11 @@ static void live_apply(void)
     int rebuild = 0;
     if (!s_vk || !InterlockedExchange(&s_live_pending, 0))
         return;
-    if ((v = InterlockedExchange(&s_live_val[0], -1)) >= 0) rebuild |= vkr_live_height(s_vk, (uint32_t)v);
+    if ((v = InterlockedExchange(&s_live_val[5], -1)) >= 0) rebuild |= vkr_live_height(s_vk, (uint32_t)v);
+    if ((v = InterlockedExchange(&s_live_val[0], -1)) >= 0) {
+        ssx3_DynResSetMaxHeight(&s_dyn, (uint32_t)v);   /* a new ceiling */
+        rebuild |= vkr_live_height(s_vk, (uint32_t)v);
+    }
     if ((v = InterlockedExchange(&s_live_val[1], -1)) >= 0) rebuild |= vkr_live_msaa(s_vk, (int)v);
     if ((v = InterlockedExchange(&s_live_val[2], -1)) >= 0) vkr_live_aniso(s_vk, (float)v);
     if ((v = InterlockedExchange(&s_live_val[3], -1)) >= 0) rebuild |= vkr_live_mblur(s_vk, (float)v / 100.0f);
@@ -3047,6 +3174,25 @@ static void be_flip(const Nv2aTarget *t)
 {
     FlipJob j;
     double tf;
+#if defined(__ANDROID__)
+    /* The window the presenter currently owns (resume, rotation, background)
+     * and the title's gamma ramp, for the swapchain present. */
+    {
+        int pw = 0, ph = 0;
+        void *win = xbox_FramebufferNativeWindow(&pw, &ph);
+        vkr_present_window(s_vk, win, (uint32_t)pw, (uint32_t)ph);
+        if (vkr_present_active(s_vk)) {
+            static unsigned last_gs = 0xFFFFFFFFu;
+            unsigned gs = xbox_FramebufferGammaSerial();
+            if (gs != last_gs) {
+                uint32_t lut[256];
+                xbox_FramebufferGammaTexels(lut);
+                vkr_present_gamma(s_vk, lut);
+                last_gs = gs;
+            }
+        }
+    }
+#endif
     if (s_hud_trace < 0)
         s_hud_trace = getenv("RECOMP_HUD_TRACE") ? atoi(getenv("RECOMP_HUD_TRACE")) : 0;
     hud_build_groups();                 /* this frame's elements, for the next */
@@ -3117,6 +3263,11 @@ static void be_flip(const Nv2aTarget *t)
     {
         extern void ssx3_PerfFlip(void);
         ssx3_PerfFlip();                /* [PERF] frame times (src/perf.c) */
+    }
+    if (s_dyn.cfg.enabled) {
+        uint32_t h = ssx3_DynResFlip(&s_dyn, now_ms(), dynres_measurable());
+        if (h)
+            ssx3_LiveRender(5, (int)h); /* the new height: applied by live_apply below */
     }
     tf = s_stats ? now_ms() : 0;
     progs_flip();
@@ -3335,10 +3486,14 @@ int vkr_backend_install(void)
     s_vk = vkr_create();
     if (!s_vk)
         return 0;
+    dynres_init();
     if (pthread_create(&th, NULL, flip_thread, NULL) != 0)
         return 0;
     pthread_detach(th);
     nv2a_exec_set_backend(&s_backend);
     fprintf(stderr, "[VKR] backend installed\n");
+#if defined(__ANDROID__)
+    vk_present_boot();
+#endif
     return 1;
 }

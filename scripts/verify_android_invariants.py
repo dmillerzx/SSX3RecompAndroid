@@ -31,8 +31,9 @@ def main() -> int:
         [
             ("VKR_FRAMES == 3", r"#define\s+VKR_FRAMES\s+3\b"),
             ("VSH SPIR-V JIT wired", r"vsh_spv_compile\s*\("),
-            ("AHardwareBuffer Vulkan ext", r"VK_ANDROID_external_memory_android_hardware_buffer"),
-            ("AHardwareBuffer_allocate", r"AHardwareBuffer_allocate\s*\("),
+            ("Frag SPIR-V combiner generator wired", r"frag_spv_compile\s*\("),
+            ("Direct Vulkan swapchain present (supersedes AHB zero-copy)", r"VK_KHR_SWAPCHAIN_EXTENSION_NAME"),
+            ("Volk dynamic Vulkan loader (for libadrenotools Turnip)", r"volkLoadDevice\s*\("),
             ("D24_UNORM_S8_UINT preferred on Android", r"#ifdef\s+__ANDROID__.*?VK_FORMAT_D24_UNORM_S8_UINT"),
             ("pcache_graphics pipeline cache", r"vkCreatePipelineCache\s*\("),
             ("set_stencil last_st_words dedup", r"memcmp\s*\(\s*c->last_st_words\s*,\s*words"),
@@ -44,7 +45,7 @@ def main() -> int:
     check_file(
         repo / "src/vk/vkr_backend.c",
         [
-            ("AHB publish path", r"xbox_FramebufferPublishAHB\s*\("),
+            ("Direct swapchain present path", r"vkr_present_active\s*\("),
         ],
         errors,
     )
@@ -74,15 +75,8 @@ def main() -> int:
         errors,
     )
 
-    xboxrecomp = repo.parent / "src_xboxrecomp"
-    if xboxrecomp.exists():
-        check_file(
-            xboxrecomp / "src/video/fb_present_sdl.c",
-            [
-                ("SDL zero-copy AHB EGLImage", r"xbox_FramebufferPublishAHB"),
-            ],
-            errors,
-        )
+    # Direct Vulkan window swapchain present (vkr_present_inc.h) supersedes
+    # the earlier src_xboxrecomp AHB EGLImage zero-copy path.
 
     if errors:
         print("FAILED Android/Adreno 650 invariant check:", file=sys.stderr)

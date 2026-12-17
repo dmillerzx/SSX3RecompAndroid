@@ -68,9 +68,18 @@ static const char *build_stamp(void)
 #endif
 }
 
+/* The custom driver selected in recomp.cfg (RECOMP_VK_DRIVER="turnip");
+ * unset or "system" is the phone's own driver. */
+static const char *current_driver(void)
+{
+    const char *d = getenv("RECOMP_VK_DRIVER");
+
+    return (d && *d && strcmp(d, "system")) ? d : "";
+}
+
 static int persisted_software(void)
 {
-    char path[600], line[256], stamp[80] = "";
+    char path[600], line[256], stamp[80] = "", drv[40] = "";
     FILE *f;
     int sw = 0;
 
@@ -99,10 +108,17 @@ static int persisted_software(void)
             snprintf(s_persisted_why, sizeof s_persisted_why, "%s", v);
         else if (!strcmp(p, "version"))
             snprintf(stamp, sizeof stamp, "%s", v);
+        else if (!strcmp(p, "driver"))
+            snprintf(drv, sizeof drv, "%s", v);
         else if (!strcmp(p, "renderer") && !strcmp(v, "sw"))
             sw = 1;
     }
     fclose(f);
+    /* A record belongs to the driver that made it: the Turnip package and the
+     * phone's own driver are different code; one stalling says nothing about
+     * the other. Files without a driver line are the system driver's. */
+    if (sw && strcmp(drv, current_driver()))
+        return 0;
     if (sw && strcmp(stamp, build_stamp())) {
         fprintf(stderr, "[GPU] gpu.cfg was written by %s, this build is %s: "
                         "trying the GPU again\n",
@@ -132,8 +148,21 @@ void gpu_profile_persist_software(const char *why)
                "# pipeline. Delete this file to try Vulkan on this device again;\n"
                "renderer=sw\n"
                "version=%s\n"
-               "reason=%s\n", build_stamp(), clean);
+               "driver=%s\n"
+               "reason=%s\n", build_stamp(), current_driver(), clean);
     fclose(f);
+}
+
+int gpu_profile_default_height(int tier, int panel_height)
+{
+    int cap;
+
+    if (panel_height <= 0)
+        return 0;
+    cap = tier <= 0 ? 480 : tier == 1 ? 720 : 0;
+    if (cap && panel_height > cap)
+        panel_height = cap;
+    return panel_height;
 }
 
 GpuProfile gpu_profile_classify(const char *device_name, unsigned vendor_id,
@@ -154,21 +183,29 @@ GpuProfile gpu_profile_classify(const char *device_name, unsigned vendor_id,
     g.reason = "no rule matches this device, so it is tried as a normal GPU";
     g.use_sw = 0;
     g.tier = 1;
+    /* Every GPU family draws with the generated combiner and vertex shaders
+     * (frag_spv.c, vsh_spv.c): on an Xclipse 940 they cut the 1080p race's
+     * GPU time from 9.7-10.3 to 6.7-7.5 ms, and Adreno 5xx / PowerVR
+     * compilers cannot build the interpreter's pipeline at all. The env vars
+     * RECOMP_VKR_FRAG_SPV=0 and RECOMP_VSH_SPV=0 put the interpreter back. */
+    g.frag_spv = 1;
+    g.vsh_spv = 1;
 
     model = name_has(device_name, "Adreno") ? model_number(device_name) : 0;
     gen = model / 100;
 
     if (model && gen >= 1 && gen <= 5) {
-        /* The whole 5xx generation shares the old GL compiler; the combiner
-         * shader is the same one that fails on every a5xx part tested. */
+        /* The whole 5xx generation shares the old compiler that cannot build
+         * the combiner interpreter; the generated shaders (frag_spv.c and
+         * vsh_spv.c) are straight-line code it compiles in milliseconds. */
         g.family = "adreno-5xx";
         g.tier = 0;
-        g.use_sw = 1;
-        g.reason = "its shader compiler cannot finish the combiner fragment shader";
+        g.use_sw = 0;
+        g.reason = "generated combiner and vertex shaders; its compiler cannot build the interpreter";
     } else if (model && gen == 6) {
         g.family = "adreno-6xx";
         g.tier = 1;
-        g.reason = "combiner shader compiles in milliseconds on this generation";
+        g.reason = "generated combiner and vertex shaders; the interpreter also compiles here";
     } else if (model && gen == 7) {
         g.family = "adreno-7xx";
         g.tier = 2;
@@ -186,9 +223,12 @@ GpuProfile gpu_profile_classify(const char *device_name, unsigned vendor_id,
         g.tier = 2;
         g.reason = "RDNA-based Xclipse, full feature set";
     } else if (name_has(device_name, "PowerVR")) {
+        /* A GE8320 (Galaxy Tab A7 Lite, driver 1.386.1368) never returned from
+         * the interpreter's pipeline while the generated modules compile in
+         * 50-300 ms there, as on Adreno 5xx. */
         g.family = "powervr";
         g.tier = 0;
-        g.reason = "PowerVR Vulkan drivers are uneven; the stall guard covers a refuse";
+        g.reason = "generated combiner and vertex shaders; its compiler cannot build the interpreter";
     } else if (name_has(device_name, "SwiftShader") || name_has(device_name, "llvmpipe")
                || name_has(device_name, "lavapipe")) {
         g.family = "software-vulkan";

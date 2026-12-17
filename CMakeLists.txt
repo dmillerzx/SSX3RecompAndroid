@@ -83,6 +83,7 @@ set(GAME_SOURCES
     src/ai_rider.c
     src/hifps.c
     src/perf.c
+    src/dynamic_res.c
     src/recomp_manual.c
     src/ssx3_overrides.c
     src/ssx3_music_capture.c
@@ -125,6 +126,17 @@ elseif(ANDROID)
     add_library(${PROJECT_NAME} SHARED ${GAME_SOURCES} ${RECOMP_GEN_SOURCES}
                 src/android/sdl_main.c)
     set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME "main")
+
+    # libadrenotools (BSD-2) and its four hook libraries: the custom GPU
+    # driver loader. The hooks must land beside libmain.so (nativeLibraryDir)
+    # and inherit the 16 KB page link option above; the hook binaries end up
+    # under build-android/adrenotools/src/hook/.
+    enable_language(CXX)
+    add_subdirectory(third_party/libadrenotools ${CMAKE_BINARY_DIR}/adrenotools)
+    target_include_directories(${PROJECT_NAME} PRIVATE third_party/libadrenotools/include)
+    target_link_libraries(${PROJECT_NAME} PRIVATE adrenotools)
+    add_dependencies(${PROJECT_NAME} main_hook file_redirect_hook gsl_alloc_hook hook_impl)
+    target_sources(${PROJECT_NAME} PRIVATE src/android/vk_driver.c)
     set_source_files_properties(src/main.c PROPERTIES COMPILE_DEFINITIONS "main=ssx3_main")
     set_source_files_properties(src/android/sdl_main.c PROPERTIES COMPILE_DEFINITIONS "")
 
@@ -258,6 +270,9 @@ if(EMSCRIPTEN)
     target_compile_definitions(${PROJECT_NAME} PRIVATE SSX3_VULKAN=1)
 elseif(SSX3_VULKAN)
     add_subdirectory(src/vk ${CMAKE_BINARY_DIR}/vk)
+    # vkr_selftest compiles src/gpu_profile.c, which includes build_info.h.
+    target_include_directories(vkr_selftest PRIVATE ${CMAKE_BINARY_DIR})
+    add_dependencies(vkr_selftest ssx3_build_info)
     target_sources(${PROJECT_NAME} PRIVATE src/vk/vkr_backend.c src/vk/vkr_hdtex.c)
     target_include_directories(${PROJECT_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/vk ${XBOXRECOMP_DIR}/src/kernel)
@@ -342,6 +357,12 @@ if(UNIX AND NOT ANDROID)
     enable_testing()
     add_executable(gpu_profile_test tests/gpu_profile_test.c src/gpu_profile.c)
     add_test(NAME gpu_profile_test COMMAND gpu_profile_test)
+    add_executable(dynamic_res_test tests/dynamic_res_test.c src/dynamic_res.c)
+    add_test(NAME dynamic_res_test COMMAND dynamic_res_test)
+    add_executable(vkr_pipekeys_test tests/vkr_pipekeys_test.c src/vk/vkr_pipekeys.c)
+    add_test(NAME vkr_pipekeys_test COMMAND vkr_pipekeys_test)
+    add_executable(frag_spv_test tests/frag_spv_test.c src/vk/frag_spv.c)
+    add_test(NAME frag_spv_test COMMAND frag_spv_test)
 endif()
 
 # ctest: the texture dump skips surfaces redrawn every frame (tests/hdtex_dump_test.c).

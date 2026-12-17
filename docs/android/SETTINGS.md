@@ -26,6 +26,7 @@ one-off).
 | Row | Values | Variable |
 | --- | --- | --- |
 | Resolution | Auto / 480p / 720p / 1080p / 1440p / 2160p | `RECOMP_RES` |
+| Dynamic resolution | Off / On | `RECOMP_DYN_RES` |
 | Screen aspect | Auto / 16:9 / 21:9 / 32:9 / 4:3 | `RECOMP_WIDESCREEN` |
 | Antialiasing | Off / 2x / 4x / 8x | `RECOMP_MSAA` |
 | Anisotropic filtering | Off / 4x / 8x / 16x | `RECOMP_ANISO` |
@@ -43,10 +44,15 @@ one-off).
 | Debug menu | Off / On | `RECOMP_DEBUG_MENU` |
 | Money cheat | Off / On | `RECOMP_MONEY_CHEAT` |
 | Log detail | Errors … Everything | `RECOMP_LOG_LEVEL` |
+| GPU driver | System / Turnip | `RECOMP_VK_DRIVER` |
 
 The launcher's own Settings screen still writes `recomp.cfg`, and its
 *Render resolution* row now offers the same choice as three values: the
-panel's short side, 720p, or the original 480.
+panel's short side, 720p, or the original 480. The launcher also writes
+`RECOMP_VK_HOOK_DIR`, `RECOMP_VK_DRIVER_DIR` and `RECOMP_VK_DRIVER_LIB` when
+Turnip is chosen. *Turnip* is Mesa's Vulkan driver for Adreno 6xx–8xx on
+Android 11 or newer (see `docs/android/GPU-DRIVER.md`) and takes effect on the
+next start; the row is in the launcher's Settings screen only.
 
 Each row writes the variable in its own grammar: `RECOMP_HDTEX` takes a
 directory name (`hd-textures`, or `0` for off), `RECOMP_MBLUR` a strength
@@ -69,6 +75,13 @@ effect the next time the game starts.
 The resolution row is offered like on a desktop; *Auto* is the display's short
 side, taken from `WindowManager.getMaximumWindowMetrics()` (the activity's own
 metrics exclude the system bars and render smaller for no reason).
+
+The launcher's **Render resolution** row defaults to *Panel* (that same short
+side), and the renderer caps the automatic choice by GPU tier on first start:
+720p on tier 1 (Adreno 6xx, Mali) and 480p on tier 0. Choosing 720p or 480p
+explicitly, or setting the resolution in the in-game options screen, is used
+as chosen; tier 2 GPUs (Adreno 7xx/8xx, Xclipse) render at the panel height.
+The log line is `[VKR] render height <panel>p capped to <cap>p (GPU tier N; ...)`.
 
 ## Older files
 
