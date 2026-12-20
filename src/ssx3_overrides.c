@@ -11,6 +11,7 @@
  */
 #include "log.h"
 #include "settings.h"
+#include "settings_page.h"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -176,43 +177,73 @@ int ssx3_InGame(void)
 }
 
 static int ssx3_FullScreenPanelUp(void);
+static int ssx3_LegacyPanelUp(void);
+
+/* The game's own list of modal in-game screens: the manager at
+ * [state+0x48], its modal container at mgr+0x18 (head field mgr+0x24),
+ * next links at +8, self-linked end sentinel (sub_002026A0's test),
+ * active bit 0x20 of the screen word +0x1C. sub_00204300 returns the
+ * first node with that bit. The HUD sits in the manager's other list and
+ * never appears here. */
+static uint32_t ssx3_ModalActive(void)
+{
+    uint32_t app = MEM32(VA(0x003A930C)), state, mgr, n;
+    int k;
+
+    if (app < 0x10000u)
+        return 0;
+    state = MEM32(app + 4);
+    if (state < 0x10000u || MEM32(state) != VA(0x00299D7C))
+        return 0;
+    mgr = MEM32(state + 0x48);
+    if (mgr < 0x10000u)
+        return 0;
+    n = MEM32(mgr + 0x24);
+    for (k = 0; k < 32 && n >= 0x10000u; k++) {
+        uint32_t next = MEM32(n + 8);
+        if (next == n || MEM32(n + 4) == n)
+            break;
+        if (MEM8(n + 0x1C) & 0x20)
+            return n;
+        n = next;
+    }
+    return 0;
+}
 
 /* ... and not while an MCOMM station prompt fills the screen: those panels
  * are 4:3 art like the menus (laid out for widescreen their background
- * stretched to the edges, white and grey, under a frame in the middle). */
-/* The state has to last this long before the pillarbox follows it: a screen
- * that is up for a frame or two (a panel closing, a transition) otherwise
- * flickers the whole picture between 4:3 and the window's shape, which a
- * player on a 16:9 handheld reports as "it drops to 4:3 and back". */
-#define WS_HOLD_S 0.6
-
+ * stretched to the edges, white and grey, under a frame in the middle).
+ * The panel test is the modal-screen list itself, so the frames while the
+ * screen is opening (state 3, which the old 4..6 test skipped) count too
+ * and no hold is needed. */
 int ssx3_WidescreenNow(void)
 {
-    static int held = -1;
-    static double t_diff;
+    static int trace = -1, last_old = -1, last_new = -1;
     int want;
-    double now;
 
     if (ssx3_Aspect() <= 4.0f / 3.0f + 0.01f)
         return 0;
     want = ssx3_InGame() && !ssx3_FullScreenPanelUp();
-    now = log_uptime();
-    if (held < 0) {
-        held = want;
-        t_diff = now;
-        return held;
+    if (trace < 0) {
+        const char *e = getenv("RECOMP_WS_TRACE");
+        trace = e && *e && *e != '0';
     }
-    if (want == held) {
-        t_diff = now;
-        return held;
+    if (trace) {
+        int in_game = ssx3_InGame();
+        int old = in_game && !ssx3_LegacyPanelUp();
+        if (old != last_old || want != last_new) {
+            uint32_t scr = ssx3_ModalActive(), word = 0, type = 0;
+            if (scr) {
+                word = MEM16(scr + 0x1C);
+                type = MEM32(scr + 0x4C);
+            }
+            log_msg(LOG_INFO, "WS", "old=%d new=%d inGame=%d modal=%08X type=%X state=%u word=%04X",
+                    old, want, in_game, scr, type, (word >> 8) & 0x3F, word);
+            last_old = old;
+            last_new = want;
+        }
     }
-    if (now - t_diff >= WS_HOLD_S) {
-        held = want;
-        t_diff = now;
-        log_msg(LOG_DEBUG, "WS", "widescreen %s: ingame %d, full-screen panel %d",
-                held ? "on" : "off", ssx3_InGame(), ssx3_FullScreenPanelUp());
-    }
-    return held;
+    return want;
 }
 
 /*
@@ -727,15 +758,31 @@ void sub_0009C7A0(void)
  * (who opened it: 0x1F = "enter the lodge?"). */
 extern void sub_000C4C20_gen(void);
 
-static uint32_t s_station_id = 0xFFFFFFFFu;   /* the station whose gate the rider is at */
+/* Track/station table in the XBE image (docs/station-notes.md): 23 rows of
+ * 0x64 bytes, id 0..0x16; 0x17 is the phase-14 "no station" sentinel, not
+ * a row. Row +4 is the ASCII name, +0x58 the is_station flag. */
+#define TRACK_TABLE 0x002FE0D8u
+#define TRACK_SZ    0x64u
+#define TRACK_N     0x17u
+
+/* The game's current track/station id: sub_0004FD70() = [0x367F88]. */
+static uint32_t current_station(void)
+{
+    uint32_t id = MEM32(0x00367F88u);
+    if (id >= TRACK_N) return 0xFFFFFFFFu;
+    if (!MEM32(TRACK_TABLE + id * TRACK_SZ + 0x58u))
+        return 0xFFFFFFFFu;
+    return id;
+}
 
 static const char *station_name(uint32_t id)
 {
-    static char buf[32];
-    switch (id) {
-    case 0x17: return "Green Base Station";
+    static char buf[40];
+    if (id >= TRACK_N) {
+        snprintf(buf, sizeof buf, "no station (id 0x%X)", id);
+        return buf;
     }
-    snprintf(buf, sizeof buf, "station %u", id);
+    snprintf(buf, sizeof buf, "%.39s", (const char *)XBOX_PTR(TRACK_TABLE + id * TRACK_SZ + 4u));
     return buf;
 }
 
@@ -745,9 +792,9 @@ void sub_000C4C20(void)
     uint32_t type = MEM32(g_esp + 4);
     if (on < 0) on = getenv("RECOMP_STATION_TRACE") != NULL;
     if (type == 0x1F)
-        log_msg(LOG_INFO, "PLAY", "at the lodge of %s: enter? (prompt)", station_name(s_station_id));
+        log_msg(LOG_INFO, "PLAY", "at the lodge of %s: enter? (prompt)", station_name(current_station()));
     else if (type == 0x21)
-        log_msg(LOG_INFO, "PLAY", "at the transport of %s (prompt)", station_name(s_station_id));
+        log_msg(LOG_INFO, "PLAY", "at the transport of %s (prompt)", station_name(current_station()));
     else
         log_msg(LOG_DEBUG, "PLAY", "in-game screen type 0x%X opened", type);
     if (on) {
@@ -768,8 +815,9 @@ void sub_000C4C20(void)
  * Station gate objects (lodge / transport): sub_000D5A60 is their per-frame
  * method; +0x10 state (0 = rider at the gate -> prompt), +0x14 kind (0 =
  * lodge -> in-game screen 0x1F "enter the lodge?", 2 = screen 0x21),
- * +0x0C/+0x1C flags, +0x18 a station id. RECOMP_STATION_TRACE=1 logs each
- * object's fields whenever they change.
+ * +0x0C/+0x1C flags, +0x18 the ride's track id (0x17 sentinel at a gate
+ * prompt). RECOMP_STATION_TRACE=1 logs each object's fields whenever they
+ * change.
  */
 extern void sub_000D5A60_gen(void);
 
@@ -781,15 +829,13 @@ void sub_000D5A60(void)
     uint32_t o = g_ecx;
     uint32_t before = o >= 0x10000u ? MEM32(o + 0x10) : 0;
     if (on < 0) on = getenv("RECOMP_STATION_TRACE") != NULL;
-    if (o >= 0x10000u)
-        s_station_id = MEM32(o + 0x18);   /* its prompt opens from inside this call */
     sub_000D5A60_gen();
     if (o >= 0x10000u) {
         uint32_t after = MEM32(o + 0x10), kind = MEM32(o + 0x14);
         /* 0 rider at the gate, 1 prompt up, 2 answered, 3 said no */
         if (after != before && after == 3 && before == 2)
             log_msg(LOG_INFO, "PLAY", "said no to the %s of %s", kind == 0 ? "lodge" : "transport",
-                    station_name(MEM32(o + 0x18)));
+                    station_name(current_station()));
     }
     if (on && o >= 0x10000u) {
         int i;
@@ -841,8 +887,11 @@ void sub_000E1B90(void)
  * 0x3992D0 (sub_00148CB0(6)) reads above 0.9 -- which happens in stretches of
  * a course, e.g. Metro-City's glowing tunnel. A choice made for the console's
  * GPU (xemu shows the same drop). Cleared after the update, so the game
- * renders every update; RECOMP_FPS30=1 keeps the game's own choice. Each
- * change of the game's choice is logged as [FPS30].
+ * renders every update; RECOMP_FPS30=1 keeps the game's own choice.
+ * RECOMP_FPS_CAP=30 sets the flag on every in-game update, whatever the game
+ * wants: in-game renders at 30 FPS, game speed unchanged (the logic still
+ * runs at 60 updates/s). Each change of the game's choice is logged as
+ * [FPS30].
  */
 extern void sub_000CC8F0_gen(void);
 extern void ssx3_CamPreUpdate(void);
@@ -850,12 +899,13 @@ extern void ssx3_CamPostUpdate(uint32_t state);
 
 void sub_000CC8F0(void)
 {
-    static int keep = -1, last = -1;
+    static int keep = -1, last = -1, cap30 = 0;
     uint32_t self = g_ecx, app;
     int want;
     if (keep < 0) {
-        const char *e = getenv("RECOMP_FPS30");
+        const char *e = getenv("RECOMP_FPS30"), *c = getenv("RECOMP_FPS_CAP");
         keep = e && *e && *e != '0';
+        cap30 = c && atoi(c) == 30;
     }
     ssx3_CamPreUpdate();                  /* the modern race camera: camera_mode.c */
     {
@@ -874,11 +924,14 @@ void sub_000CC8F0(void)
             players = MEM32(MEM32(self + 0x84) + 0x10);
         fprintf(stderr, "[FPS30] t=%lu game wants %s (players %u)%s\n",
                 GetTickCount(), want ? "30 Hz" : "60 Hz", players,
-                want && !keep ? " -- overridden, rendering at 60" : "");
+                cap30 ? " -- capped at 30 (RECOMP_FPS_CAP)"
+                      : want && !keep ? " -- overridden, rendering at 60" : "");
         fflush(stderr);
         last = want;
     }
-    if (!keep)
+    if (cap30)
+        ST8(app + 0x38, 1);
+    else if (!keep)
         ST8(app + 0x38, 0);
 }
 
@@ -1312,9 +1365,21 @@ int ssx3_InGameMenuUp(void)
 }
 
 /* The in-game screens that cover the whole screen with 4:3 art: the MCOMM
- * station prompts, lodge (opened as in-game screen 0x1F) and transport
- * (0x21). Shown pillarboxed, like the menus (ssx3_WidescreenNow). */
+ * station prompts, lodge (type 0x1F) and transport (type 0x21). Shown
+ * pillarboxed, like the menus (ssx3_WidescreenNow). Types from the modal
+ * list; the screen is the active one (bit 0x20 of its word). */
 static int ssx3_FullScreenPanelUp(void)
+{
+    uint32_t scr = ssx3_ModalActive(), type;
+    if (!scr)
+        return 0;
+    type = MEM32(scr + 0x4C);
+    return type == 0x1F || type == 0x21;
+}
+
+/* The previous heuristic (remembered screen vtable, states 4..6), kept for
+ * the RECOMP_WS_TRACE comparison only. */
+static int ssx3_LegacyPanelUp(void)
 {
     uint32_t vt = s_ingame_menu_vt;
     return (vt == VA(0x00298650) || vt == VA(0x00298788)) && ssx3_InGameMenuUp();
@@ -1676,11 +1741,42 @@ static void row_probe(void)
 
 /* ---- the options list, as the settings rows need it --------------------- */
 
-static uint32_t g_opt_list;
+static uint32_t g_opt_list;          /* the Options screen's list widget */
+static uint32_t s_opt_screen;        /* the screen object it was found on */
+static int s_opt_state;              /* that screen's last state seen here */
+static int s_opt_relabelled;         /* this visit's row already says VIDEO */
+static int s_opt_attempts;           /* relabel tries this visit */
+
+/* The Options screen's list (vtable 002F8958, eight rows) and its container
+ * among the screen's children (the parent at +0x5C). The screen's state
+ * changes bring other screens too, so the pointer is kept across them (it
+ * used to be cleared on any other screen's call, which left the selection
+ * reading -1 and the entry row's A press unrecognised) and checked here. */
+static int opt_list_ok(uint32_t scr)
+{
+    uint32_t head, n;
+    int k;
+
+    if (!g_opt_list || MEM32(g_opt_list) != 0x002F8958u || MEM8(g_opt_list + 0x96) != 8)
+        return 0;
+    head = MEM32(scr + 0x24 + 0xC);
+    for (n = head, k = 0; n >= 0x10000u && k < 24; k++) {
+        if (MEM32(g_opt_list + 0x5C) == n)
+            return 1;
+        n = MEM32(n + 8);
+        if (n == head)
+            break;
+    }
+    return 0;
+}
 
 int ssx3_OptionsRowSelected(void)
 {
-    if (!g_opt_list)
+    /* The screen object's own state, not the last-active screen id: the id
+     * stays 24 through the Options close and the next screen's opening. */
+    if (!g_opt_list || MEM32(g_opt_list) != 0x002F8958u || MEM8(g_opt_list + 0x96) != 8
+        || !s_opt_screen || (int32_t)MEM32(s_opt_screen + 0xC) != 24
+        || ((MEM16(s_opt_screen + 0x1C) >> 8) & 0x3F) != 5)
         return -1;
     return (int)MEM8(g_opt_list + 0x95);
 }
@@ -1690,7 +1786,7 @@ int ssx3_OptionsRowSelected(void)
  * game draws the new text with its own font, bar and navigation. */
 int ssx3_RelabelRow(const char *from, const char *to)
 {
-    size_t n = strlen(from), j;
+    size_t n = strlen(from), tn = strlen(to), j;
     uint32_t va;
     int hits = 0;
 
@@ -1706,7 +1802,9 @@ int ssx3_RelabelRow(const char *from, const char *to)
         if (j != n)
             continue;
         for (j = 0; j < n; j++) {
-            char c = to[j] ? to[j] : ' ';
+            /* A label shorter than the old one is space-padded: reading to[j]
+             * past its NUL picked up whatever literal follows it ("VIDEO R"). */
+            char c = j < tn ? to[j] : ' ';
             p[j * 2] = c;
             p[j * 2 + 1] = 0;
         }
@@ -1719,32 +1817,61 @@ void sub_00202460(void)
 {
     uint32_t scr = g_ecx;
     if (scr && (int32_t)MEM32(scr + 0xC) == 24) {
-        if (!g_opt_list) {
-            static uint32_t known;
-            if (known && MEM32(known) == 0x002F8958u) {
-                g_opt_list = known;
-            } else {
-                uint32_t va;
-                for (va = 0x81000000u; va + 0xC0u < 0x81300000u; va += 4) {
-                    const unsigned char *p = (const unsigned char *)XBOX_PTR(va);
-                    if (*(const uint32_t *)p != 0x002F8958u)
-                        continue;
-                    if (p[0x96] == 8 && p[0x97] == 8) {
-                        g_opt_list = known = va;
-                        break;
+        int state = (MEM16(scr + 0x1C) >> 8) & 0x3F;
+
+        /* The row is the settings page's entry. With the page off the list
+         * keeps the game's own Credits row: it used to be relabelled in every
+         * build, leaving VIDEO over the credits reel. */
+        s_opt_screen = scr;
+        if (state != s_opt_state) {
+            /* A new visit rebuilds the rows with the game's own strings, so
+             * the relabel starts over at the opening. */
+            if (state == 4) {
+                s_opt_relabelled = 0;
+                g_opt_list = 0;
+            }
+            if (state == 4 || state == 5)
+                s_opt_attempts = 0;
+            s_opt_state = state;
+        }
+        if (ssx3_SettingsPageOn() && !s_opt_relabelled && s_opt_attempts < 16) {
+            if (!opt_list_ok(scr)) {
+                static uint32_t known;
+                g_opt_list = 0;
+                if (known && MEM32(known) == 0x002F8958u && MEM8(known + 0x96) == 8)
+                    g_opt_list = known;
+                if (g_opt_list && !opt_list_ok(scr))
+                    g_opt_list = 0;
+                if (!g_opt_list) {
+                    uint32_t va;
+                    for (va = 0x81000000u; va + 0xC0u < 0x81300000u; va += 4) {
+                        const unsigned char *p = (const unsigned char *)XBOX_PTR(va);
+                        if (*(const uint32_t *)p != 0x002F8958u)
+                            continue;
+                        if (p[0x96] != 8 || p[0x97] != 8)
+                            continue;
+                        g_opt_list = va;
+                        if (opt_list_ok(scr)) {      /* the screen's own list */
+                            known = va;
+                            break;
+                        }
+                        g_opt_list = 0;
                     }
                 }
             }
             if (g_opt_list) {
-                int hits = ssx3_RelabelRow("Credits", "VIDEO");
-                fprintf(stderr, "[PAGE] options list %08X, entry relabel %d\n", g_opt_list, hits);
-                fflush(stderr);
+                /* The label strings are filled in while the screen opens: a
+                 * miss is retried, a bounded number of times per visit. */
+                s_opt_attempts++;
+                if (ssx3_RelabelRow("Credits", "VIDEO") > 0) {
+                    s_opt_relabelled = 1;
+                    fprintf(stderr, "[PAGE] options list %08X, entry relabel 1\n", g_opt_list);
+                    fflush(stderr);
+                }
             }
         }
         ram_scan();
         row_probe();
-    } else {
-        g_opt_list = 0;
     }
     {
         /* RECOMP_UI_TRACE=2: every screen state change, with the screen's
@@ -2618,17 +2745,21 @@ void ssx3_StreamDump(void)
 extern void sub_00234BE0_gen(void);
 
 /*
- * Rescue for a lost fence wake (default on; RECOMP_BLOCK_RESCUE=0 off).
- * BlockOnTime's far path sleeps on the event at dev+0x1DBC with no timeout
- * until the GPU's NO_OPERATION(5) software method sets it, and returns after
- * one wake. In ~1 run in 10 the wake never comes: the main thread waited
- * 417 s for time 0x1ECF while the fence stood at 0x1ED3 -- already past it --
- * with the executor idle, and the race never loaded ("43%" with draws
- * stopped). A watchdog thread checks every millisecond: a wait older than
- * 2 ms (was 200 ms: each rescue was a visible hitch, and input pressed
- * during it could be lost; D3D's own wake for a reached fence often took
- * 25-45 ms -- the executor's idle wake waits 30 ms on a 16 ms clock) whose
- * time the fence has reached (D3D's own test: cur - time >= cur -
+ * Rescue for a lost fence wake (default on only with RECOMP_SWM_EXACT=0;
+ * RECOMP_BLOCK_RESCUE=0 off). BlockOnTime's far path sleeps on the event at
+ * dev+0x1DBC with no timeout until the GPU's NO_OPERATION(5) software method
+ * sets it, and returns after one wake. With the write-1-to-clear interrupt
+ * model (RECOMP_SWM_EXACT, the default) the wake is delivered by D3D's own
+ * handler on the guest's ack, so this watchdog does not wake anything; it is
+ * kept for the diagnostics below ([BLOCK-STUCK], RECOMP_GUESTCPU_STATS,
+ * RECOMP_SLOW_STACKS). In the old mode, ~1 run in 10 the wake never came: the
+ * main thread waited 417 s for time 0x1ECF while the fence stood at 0x1ED3 --
+ * already past it -- with the executor idle, and the race never loaded ("43%"
+ * with draws stopped). A watchdog thread checks every millisecond: a wait
+ * older than 2 ms (was 200 ms: each rescue was a visible hitch, and input
+ * pressed during it could be lost; D3D's own wake for a reached fence often
+ * took 25-45 ms -- the executor's idle wake waits 30 ms on a 16 ms clock)
+ * whose time the fence has reached (D3D's own test: cur - time >= cur -
  * fence) gets the wake it was owed, set from the host, and is logged as
  * [BLOCK-RESCUE] with the state of the software-method chain so the cause
  * can still be found. A wait whose time is NOT reached after 2 s is logged
@@ -2637,6 +2768,7 @@ extern void sub_00234BE0_gen(void);
 extern void xbox_Nv2aSwmDiag(char *buf, size_t n);
 extern uint32_t xbox_TickCountMs(void);
 extern int  xbox_KeSetEventFromHost(uint32_t guest_va);
+extern int  xbox_Nv2aSwmExact(void);
 
 static DWORD WINAPI block_rescue_thread(LPVOID unused)
 {
@@ -2755,6 +2887,8 @@ static DWORD WINAPI block_rescue_thread(LPVOID unused)
         fence = MEM32(MEM32(dev + 0x30));
         cur = MEM32(dev + 0x2C);
         if (cur - t >= cur - fence) {
+            if (xbox_Nv2aSwmExact())
+                continue;               /* exact model: no host rescue */
             if (since == rescued_call)
                 continue;               /* already woken; let it run */
             rescued_call = since;
@@ -2840,7 +2974,8 @@ extern void xbox_Nv2aSwmHandled(void);
 void sub_0023BA20(void)
 {
     sub_0023BA20_gen();
-    xbox_Nv2aSwmHandled();
+    if (!xbox_Nv2aSwmExact())
+        xbox_Nv2aSwmHandled();      /* RECOMP_SWM_EXACT=0 only */
 }
 
 /*
@@ -2865,7 +3000,7 @@ void sub_0023B490(void)
         const char *e = getenv("RECOMP_VBLANK_FAST_ACK");
         on = !(e && e[0] == '0');
     }
-    if (on && regs >= 0xFD000000u && regs < 0xFE000000u)
+    if (on && !xbox_Nv2aSwmExact() && regs >= 0xFD000000u && regs < 0xFE000000u)
         ST32(regs + 0x100, MEM32(regs + 0x100) & ~0x01000000u);
     sub_0023B490_gen();
 }
