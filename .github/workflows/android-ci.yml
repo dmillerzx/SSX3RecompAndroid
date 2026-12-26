@@ -13,6 +13,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          lfs: true
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -20,7 +22,7 @@ jobs:
           python-version: '3.12'
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -36,7 +38,7 @@ jobs:
           set -euo pipefail
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           BT=$(ls -d "$SDK/build-tools/"* | sort -V | tail -n 1)
-          PLATFORM=$(ls -d "$SDK/platforms/android-"*/android.jar | sort -V | tail -n 1)
+          PLATFORM=$(ls -d "$SDK/platforms/android-"[0-9][0-9]/android.jar | sort -V | tail -n 1)
           echo "Using build-tools: $BT"
           echo "Using platform:    $PLATFORM"
 
@@ -64,7 +66,7 @@ jobs:
             --min-sdk-version 29 --target-sdk-version 34 \
             "$OUT/res/resources.zip"
 
-          javac -Xlint:none -encoding UTF-8 --release 8 \
+          javac -Xlint:none -encoding UTF-8 -source 8 -target 8 \
             -classpath "$PLATFORM" -d "$OUT/classes" \
             $(find android/java "$OUT/gen" -name '*.java')
           echo "Android Java/resource compile succeeded."
