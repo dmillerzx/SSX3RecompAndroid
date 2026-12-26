@@ -11,19 +11,25 @@
   <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/dmillerzx/SSX3RecompAndroid">
     <img src="https://img.shields.io/badge/Updates-Obtainium%20Ready-purple?style=for-the-badge" alt="Obtainium Ready">
   </a>
-  <a href="https://github.com/dmillerzx/SSX3RecompAndroid/releases">
-    <img src="https://img.shields.io/github/downloads/dmillerzx/SSX3RecompAndroid/total?style=for-the-badge&color=teal" alt="Total Downloads">
-  </a>
   <img src="https://img.shields.io/badge/Verified-Retroid%20Pocket%205-blueviolet?style=for-the-badge" alt="Verified on Retroid Pocket 5">
   <a href="https://github.com/dmillerzx/SSX3RecompAndroid/blob/main/LICENSE">
     <img src="https://img.shields.io/github/license/dmillerzx/SSX3RecompAndroid?style=for-the-badge&color=lightgrey" alt="License">
   </a>
-  <a href="https://playported.com/ports/1080-ssx-3/">
-    <img src="https://playported.com/badge.svg" alt="Listed on PlayPorted">
-  </a>
   <img src="https://img.shields.io/badge/Game%20Data-BYOD%20Required-blue?style=for-the-badge" alt="BYOD Required">
   <a href="https://github.com/sponsors/dmillerzx">
     <img src="https://img.shields.io/badge/Sponsor-%40dmillerzx-pink?style=for-the-badge&logo=githubsponsors" alt="Sponsor @dmillerzx">
+  </a>
+  <a href="https://playported.com/ports/1080-ssx-3/">
+    <img src="https://img.shields.io/badge/Listed%20on-PlayPorted-2ea44f?style=for-the-badge" alt="Listed on PlayPorted">
+  </a>
+  <a href="https://github.com/dmillerzx/SSX3RecompAndroid/issues">
+    <img src="https://img.shields.io/github/issues/dmillerzx/SSX3RecompAndroid?style=for-the-badge&color=orange" alt="GitHub Issues">
+  </a>
+  <a href="https://github.com/dmillerzx/SSX3RecompAndroid/releases">
+    <img src="https://img.shields.io/github/downloads/dmillerzx/SSX3RecompAndroid/total?style=for-the-badge&color=teal" alt="Total Downloads">
+  </a>
+  <a href="https://github.com/dmillerzx/SSX3RecompAndroid/actions/workflows/android-ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/dmillerzx/SSX3RecompAndroid/android-ci.yml?branch=main&style=for-the-badge&label=Android%20CI" alt="Android CI">
   </a>
 </p>
 
@@ -98,3 +104,15 @@ Physical Bluetooth/USB controllers work out of the box as Pad 0. In **Settings -
 - **Upstream Android Port & `xboxrecomp` Toolkit**: [DouglasHalse/SSX3RecompAndroid](https://github.com/DouglasHalse/SSX3RecompAndroid) and [DouglasHalse/xboxrecomp](https://github.com/DouglasHalse/xboxrecomp)
 - **Gamepad Overlay Inspiration**: [LibertyRecompAndroid](https://github.com/vaduur/LibertyRecompAndroid)
 - **License**: See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). No copyrighted Microsoft/EA assets are included in this repository or its releases.
+
+---
+
+## More Android Ports
+
+Check out my other native Android ports on [github.com/dmillerzx](https://github.com/dmillerzx) (**OutRun 2006**, **Castlevania: SotN**, **Diddy Kong Racing**, **Banjo-Kazooie**, **SSX 3**, **TimeSplitters Collection**), or track automatic APK updates with [Obtainium-Emulation-Pack](https://github.com/dmillerzx/Obtainium-Emulation-Pack).
+
+---
+
+## Support
+
+If this project has been useful to you, you can support ongoing development on [GitHub Sponsors](https://github.com/sponsors/dmillerzx), [Ko-fi](https://ko-fi.com/dmillerzx), or [Buy Me a Coffee](https://buymeacoffee.com/dmillerzx). Totally optional—everything stays free and open source.

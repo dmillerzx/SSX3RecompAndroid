@@ -1,0 +1,70 @@
+name: Android CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  android-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Verify Android / Adreno 650 invariants
+        run: python3 scripts/verify_android_invariants.py
+
+      - name: Verify stderr log tag grading
+        run: python3 scripts/check_log_tags.py
+
+      - name: Compile Android resources and Java launcher
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT=$(ls -d "$SDK/build-tools/"* | sort -V | tail -n 1)
+          PLATFORM=$(ls -d "$SDK/platforms/android-"*/android.jar | sort -V | tail -n 1)
+          echo "Using build-tools: $BT"
+          echo "Using platform:    $PLATFORM"
+
+          OUT="build/ci-android"
+          mkdir -p "$OUT/res" "$OUT/gen/com/douglashalse/ssx3" "$OUT/classes"
+
+          cat > "$OUT/gen/com/douglashalse/ssx3/BuildInfo.java" <<'JAVA'
+          package com.douglashalse.ssx3;
+          public final class BuildInfo {
+              public static final String VERSION = "ci";
+              public static final String COMMIT = "ci";
+              public static final String TOOLKIT = "ci";
+              public static final String DATE = "ci";
+              public static final boolean RELEASE = false;
+              private BuildInfo() {}
+          }
+          JAVA
+
+          "$BT/aapt2" compile --dir android/res -o "$OUT/res/resources.zip"
+          "$BT/aapt2" link -o "$OUT/base.apk" \
+            -I "$PLATFORM" \
+            --manifest android/AndroidManifest.xml \
+            -A android/assets \
+            --java "$OUT/gen" \
+            --min-sdk-version 29 --target-sdk-version 34 \
+            "$OUT/res/resources.zip"
+
+          javac -Xlint:none -encoding UTF-8 --release 8 \
+            -classpath "$PLATFORM" -d "$OUT/classes" \
+            $(find android/java "$OUT/gen" -name '*.java')
+          echo "Android Java/resource compile succeeded."
