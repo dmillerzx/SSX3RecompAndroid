@@ -1,0 +1,15 @@
+{
+  "$schema": "https://recompa.app/schema/recompa.json",
+  "format": 1,
+  "kind": "port",
+  "name": "SSX 3 (Android)",
+  "game": "SSX 3",
+  "original_platform": "xbox",
+  "type": "recomp",
+  "upstream": "https://github.com/DouglasHalse/SSX3RecompAndroid",
+  "license": "GPL-2.0",
+  "description": "Native Android arm64-v8a static recompilation port of SSX 3 for Original Xbox. Requires your own PAL SSX 3 ISO or XISO disc image.",
+  "genres": ["sports", "arcade"],
+  "dual_screen": false,
+  "asset_pattern": "^ssx3-android-.*\\.apk$"
+}
