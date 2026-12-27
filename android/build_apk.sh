@@ -11,8 +11,19 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-BT=${BT:-C:/Android/android-14}                     # build-tools 34
-PLATFORM=${PLATFORM:-C:/Android/sdk/platforms/android-34/android.jar}
+SDK_ROOT=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-C:/Android/Sdk}}
+if [ -z "${BT:-}" ]; then
+    BT=$(ls -d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)
+    BT=${BT:-C:/Android/android-14}
+fi
+if [ -z "${PLATFORM:-}" ]; then
+    PLATFORM=$(ls -d "$SDK_ROOT"/platforms/android-[0-9][0-9]/android.jar 2>/dev/null | sort -V | tail -n 1 || true)
+    PLATFORM=${PLATFORM:-C:/Android/sdk/platforms/android-34/android.jar}
+fi
+if [ -z "${NDK_DIR:-}" ]; then
+    NDK_DIR=${ANDROID_NDK_HOME:-$(ls -d "$SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)}
+    NDK_DIR=${NDK_DIR:-C:/Android/android-ndk-r27c}
+fi
 ABI=${ABI:-arm64-v8a}
 SDL_LIB=${SDL_LIB:-C:/Android/sdl-prefix-16k/lib/libSDL2.so}   # 16 KB pages: docs/android/PAGES.md
 ASSETS=${ASSETS:-$ROOT/android/assets}
@@ -113,18 +124,36 @@ echo "== manifest + resources -> base.apk"
 
 echo "== java"
 # javac 23's class files make D8 (build-tools 34) die with an internal NPE in
-# its dex writer, so the Java side is compiled with a JDK 8 and dexed by the
-# D8 shipped with build-tools 30. JDK8 / D8_JAR can point elsewhere.
+# its dex writer, so prefer JDK8 / D8_JAR when present, else fall back to PATH
+# javac (with -source 8 -target 8) and the SDK build-tools d8 wrapper.
 JDK8=${JDK8:-C:/Program Files/Unity/Hub/Editor/2019.4.2f1/Editor/Data/PlaybackEngines/AndroidPlayer/OpenJDK}
 D8_JAR=${D8_JAR:-C:/Program Files/Unity/Hub/Editor/2019.4.2f1/Editor/Data/PlaybackEngines/AndroidPlayer/SDK/build-tools/30.0.2/lib/d8.jar}
-"$JDK8/bin/javac.exe" -nowarn -encoding UTF-8 -source 8 -target 8 \
+if [ -x "$JDK8/bin/javac.exe" ]; then
+    JAVAC="$JDK8/bin/javac.exe"
+    KEYTOOL="$JDK8/bin/keytool.exe"
+else
+    JAVAC=${JAVAC:-$(command -v javac)}
+    KEYTOOL=${KEYTOOL:-$(command -v keytool)}
+fi
+if [ -z "${JAVA_HOME:-}" ] || { [ ! -x "$JAVA_HOME/bin/java.exe" ] && [ ! -x "$JAVA_HOME/bin/java" ]; }; then
+    JAVA_HOME=$(cd "$(dirname "$JAVAC")/.." && pwd -W 2>/dev/null || cd "$(dirname "$JAVAC")/.." && pwd)
+    export JAVA_HOME
+fi
+"$JAVAC" -nowarn -Xlint:none -encoding UTF-8 -source 8 -target 8 \
     -classpath "$PLATFORM" -d "$OUT/classes" \
     $(find android/java "$OUT/gen" -name '*.java')
 
 echo "== dex"
 OUT_ABS=$(cd "$OUT" && pwd -W)   # C:/... : d8 rejects MSYS /c/... paths
-"$JDK8/bin/java.exe" -cp "$D8_JAR" com.android.tools.r8.D8 --min-api 30 \
-    --lib "$PLATFORM" --output "$OUT_ABS/dex" $(find "$OUT/classes" -name '*.class')
+if [ -x "$JDK8/bin/java.exe" ] && [ -f "$D8_JAR" ]; then
+    "$JDK8/bin/java.exe" -cp "$D8_JAR" com.android.tools.r8.D8 --min-api 30 \
+        --lib "$PLATFORM" --output "$OUT_ABS/dex" $(find "$OUT/classes" -name '*.class')
+elif [ -f "$BT/lib/d8.jar" ]; then
+    java -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --min-api 30 \
+        --lib "$PLATFORM" --output "$OUT_ABS/dex" $(find "$OUT/classes" -name '*.class')
+else
+    "$BT/d8" --min-api 30 --lib "$PLATFORM" --output "$OUT_ABS/dex" $(find "$OUT/classes" -name '*.class')
+fi
 
 echo "== package"
 cp "$NATIVE"  "$OUT/lib/$ABI/libmain.so"
@@ -134,7 +163,7 @@ for h in libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so libhook_i
     [ -f "$HOOK_DIR/$h" ] || { echo "missing $HOOK_DIR/$h (set HOOK_DIR; the driver card's find prints the dir)" >&2; exit 1; }
     cp "$HOOK_DIR/$h" "$OUT/lib/$ABI/$h"
 done
-STRIP=${STRIP:-C:/Android/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe}
+STRIP=${STRIP:-$NDK_DIR/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe}
 [ -x "$STRIP" ] && "$STRIP" --strip-unneeded "$OUT/lib/$ABI/libmain.so" \
                           "$OUT/lib/$ABI/libssx3import.so" \
                           "$OUT/lib/$ABI/libSDL2.so" \
@@ -146,19 +175,20 @@ STRIP=${STRIP:-C:/Android/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_
 # A 16 KB-page device refuses to load a library whose PT_LOAD alignment is
 # 4 KB ("has invalid ELF alignment"), and that failure looks like a missing
 # file. The check is here because SDL2 is built outside this repository.
-READELF=${READELF:-C:/Android/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe}
-if [ -x "$READELF" ]; then
-    for so in libmain.so libssx3import.so libSDL2.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so libhook_impl.so; do
-        align=$("$READELF" -l "$OUT/lib/$ABI/$so" | awk '/^  LOAD/{print $NF}' | sort -u | tr '\n' ' ')
-        case "$align" in
-            *0x4000*) ;;
-            *) echo "$so: PT_LOAD alignment $align, 16 KB is required." >&2
-               echo "  Relink it with -Wl,-z,max-page-size=16384; for SDL2 see" >&2
-               echo "  docs/android/PAGES.md (16 KB pages)." >&2
-               exit 1 ;;
-        esac
-    done
+READELF=${READELF:-$NDK_DIR/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe}
+if [ ! -x "$READELF" ]; then
+    echo "missing llvm-readelf at $READELF (set READELF or ANDROID_NDK_HOME)" >&2
+    exit 1
 fi
+for so in libmain.so libssx3import.so libSDL2.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so libhook_impl.so; do
+    bad=$("$READELF" -l "$OUT/lib/$ABI/$so" | awk '/^  LOAD/{v=strtonum($NF); if (v < 16384 || (v % 16384) != 0) print $NF}')
+    if [ -n "$bad" ]; then
+        echo "$so: non-16KB PT_LOAD alignment ($bad), 16 KB (0x4000) is required." >&2
+        echo "  Relink it with -Wl,-z,max-page-size=16384; for SDL2 see" >&2
+        echo "  docs/android/PAGES.md (16 KB pages)." >&2
+        exit 1
+    fi
+done
 python - "$OUT/base.apk" "$OUT/dex/classes.dex" "$OUT/lib/$ABI" "$ABI" <<'PY'
 import os, sys, zipfile
 apk, dex, libdir, abi = sys.argv[1:5]
@@ -172,16 +202,20 @@ PY
 echo "== align + sign"
 KS=android/ssx3-debug.keystore
 if [ ! -f "$KS" ]; then
-    "$JDK8/bin/keytool.exe" -genkeypair -keystore "$KS" -storepass android -keypass android \
+    "$KEYTOOL" -genkeypair -keystore "$KS" -storepass android -keypass android \
         -alias ssx3 -keyalg RSA -keysize 2048 -validity 10000 \
         -dname "CN=SSX 3 Android port, O=local"
     echo "   created $KS"
 fi
-"$BT/zipalign.exe" -f 4 "$OUT/base.apk" "$OUT/aligned-unsigned.apk"
+"$BT/zipalign.exe" -P 16 -f 4 "$OUT/base.apk" "$OUT/aligned-unsigned.apk"
 "$BT/apksigner.bat" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
     --v1-signing-enabled false --v2-signing-enabled true \
     --out "$OUT/$APK_NAME" "$OUT/aligned-unsigned.apk"
 rm -f "$OUT/aligned-unsigned.apk"
+"$BT/zipalign.exe" -c -P 16 4 "$OUT/$APK_NAME" || {
+    echo "!! $OUT/$APK_NAME failed 16 KB zipalign verification" >&2
+    exit 1
+}
 "$BT/apksigner.bat" verify --print-certs "$OUT/$APK_NAME" | head -3 || {
     echo "!! $OUT/$APK_NAME does not verify -- do not publish it" >&2
     exit 1
