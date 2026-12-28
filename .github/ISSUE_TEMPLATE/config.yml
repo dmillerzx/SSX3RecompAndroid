@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Setup Help, Device Compatibility & Q&A
+    url: https://github.com/dmillerzx/SSX3RecompAndroid/discussions
+    about: Ask setup questions, share handheld compatibility results, or discuss GPU drivers.
+  - name: Support Development (Optional)
+    url: https://github.com/sponsors/dmillerzx
+    about: Everything stays free and open source; optional tips go toward AI dev usage and extra test devices.
