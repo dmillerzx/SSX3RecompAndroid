@@ -4,8 +4,8 @@
      and calls SDL_main in libmain.so (src/android/sdl_main.c). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.douglashalse.ssx3"
-    android:versionCode="26122700"
-    android:versionName="0.2.10"
+    android:versionCode="26122900"
+    android:versionName="0.2.11"
     android:installLocation="auto">
 
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
