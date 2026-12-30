@@ -55,6 +55,17 @@
 
 ---
 
+### Upstream vs. This Fork
+
+> **Latest Verified Build:** [`android-v0.2.11`](https://github.com/dmillerzx/SSX3RecompAndroid/releases/latest) — verified 1080p widescreen on Retroid Pocket 5 (Snapdragon 865 / Adreno 650)
+
+| | Upstream (`DouglasHalse/SSX3RecompAndroid`) | This Fork (`dmillerzx/SSX3RecompAndroid`) |
+| :--- | :--- | :--- |
+| **Target Hardware** | High-end flagship Android (Galaxy S24 / Xclipse) | Adreno 650 / Vulkan 1.1 handhelds (RP5 primary target) |
+| **APK Releases / Obtainium** | Upstream builds | Signed, Obtainium-ready APKs + `.sha256` checksums |
+| **Key Additions** | Core Xbox recomp & Android port | `VkRenderPass` + `AHardwareBuffer` zero-copy, persistent pipeline cache, global `signals.log` cap, rebase invariant checks |
+| **Issue Tracker** | Upstream tracker | [Android Issues](https://github.com/dmillerzx/SSX3RecompAndroid/issues) |
+
 ### What Makes This Android Fork Different
 
 | Feature | Android Handheld Implementation |
